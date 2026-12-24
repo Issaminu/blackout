@@ -254,11 +254,15 @@ type mapping struct {
 	follows bool // the mapping shows later writes
 }
 
+// poisonBlock holds the bytes that poison copies.
+var poisonBlock = bytes.Repeat([]byte{0xEE}, cachePageSize)
+
 // poison fills bytes that a real process cannot read any more, after an unmap or past a truncate.
 // A later read returns garbage, so the checks find a reader that uses them.
+// It copies blocks, because a byte loop over a large mapping is slow.
 func poison(data []byte) {
-	for index := range data {
-		data[index] = 0xEE
+	for len(data) > 0 {
+		data = data[copy(data, poisonBlock):]
 	}
 }
 

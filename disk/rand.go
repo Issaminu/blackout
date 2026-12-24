@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"math/rand/v2"
 )
@@ -89,10 +90,7 @@ func (r *Rand) Chance(ratio Ratio) bool {
 // Fill writes random bytes into data.
 func (r *Rand) Fill(data []byte) {
 	for len(data) >= 8 {
-		value := r.Uint64()
-		for index := range 8 {
-			data[index] = byte(value >> (8 * index))
-		}
+		binary.LittleEndian.PutUint64(data, r.Uint64())
 		data = data[8:]
 	}
 	if len(data) > 0 {
