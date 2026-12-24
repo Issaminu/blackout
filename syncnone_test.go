@@ -154,9 +154,6 @@ type fakeSyncNoneBucket struct {
 	entries map[string][]byte
 }
 
-func (b *fakeSyncNoneBucket) Delete(key []byte) error { delete(b.entries, string(key)); return nil }
-func (b *fakeSyncNoneBucket) Cursor() (Cursor, error) { return nil, ErrInvalid }
-
 func (b *fakeSyncNoneBucket) Put(key, value []byte) error {
 	b.entries[string(key)] = slices.Clone(value)
 	return nil

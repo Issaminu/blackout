@@ -286,7 +286,25 @@ func newConfig(seed uint64) Config {
 // applyCapabilities disables config options, faults, and operations that target does not support.
 // When target enables every capability and hook, applyCapabilities leaves config unchanged so seed replays stay identical.
 func applyCapabilities(config *Config, target Target) {
-	caps := target.Capabilities
+	caps := target.caps()
+	if !caps.Buckets {
+		config.BucketCount = 1
+		config.NestedBuckets = false
+		config.MutationWeights[mutationCreateBucket] = 0
+		config.MutationWeights[mutationDeleteBucket] = 0
+	}
+	if !caps.Transactions {
+		config.MaxMutations = 1
+		config.Abort = disk.Never
+		config.OperationWeights[opReaders] = 0
+	}
+	if !caps.Delete {
+		config.MutationWeights[mutationDelete] = 0
+		config.MutationWeights[mutationDeleteBatch] = 0
+	}
+	if !caps.Cursor {
+		config.MutationWeights[mutationScan] = 0
+	}
 	if !caps.SyncModes {
 		config.Sync = SyncFull
 	}

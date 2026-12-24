@@ -11,6 +11,9 @@ import (
 // DefaultMaxKeySize is the default maximum key length in bytes when [Target.MaxKeySize] is zero.
 const DefaultMaxKeySize = 32768
 
+// defaultBucketName is the implicit bucket name used for flat (non-bucketed) engines such as [SimpleDB].
+const defaultBucketName = "default"
+
 // Sync controls storage synchronization for file database writes, checkpoints, and backups.
 type Sync uint8
 
@@ -25,8 +28,8 @@ const (
 	SyncNone
 )
 
-// Options configures [Target.Open].
-// A baseline engine may ignore fields for capabilities it does not declare in [Target.Capabilities].
+// Options configures [Target.Open] and [SimpleTarget].
+// A baseline engine may ignore fields for capabilities it does not support.
 type Options struct {
 	ReadOnly                 bool
 	DataPageChecksums        bool
@@ -61,22 +64,90 @@ type BucketStats struct {
 	BucketN int
 }
 
-// DB is the fundamental baseline database interface exercised by Blackout.
-// Engines may also implement optional capability interfaces:
-// [PathDB], [ShortcutsDB], [BackupDB], and [StatsDB].
+// -----------------------------------------------------------------------------
+// REQUIRED BASELINE INTERFACES
+//
+// Option A — Flat key-value store (smallest possible baseline: 4 functions total):
+//   Open + SimpleDB (Close, Get, Put) via [SimpleTarget].
+//   Optionally also implement [Deleter], [CursorBucket], [PathDB], [BackupDB], [StatsDB].
+//
+// Option B — Transactional key-value store:
+//   Open + DB (Close, View, Update) + Tx (Bucket, CreateBucket, DeleteBucket) + Bucket (Get, Put).
+//   Optionally also implement any capability interfaces below; Blackout detects all of them automatically.
+// -----------------------------------------------------------------------------
+
+// SimpleDB is the smallest possible Blackout baseline: point Get, point Put, and Close.
+// Pass an opener returning SimpleDB to [SimpleTarget].
+//
+// Optional capabilities auto-detected on SimpleDB:
+//   - [Deleter] (Delete)
+//   - [CursorBucket] (Cursor)
+//   - [PathDB], [BackupDB], [StatsDB]
+type SimpleDB interface {
+	Close() error
+	Get(key []byte) ([]byte, error)
+	Put(key, value []byte) error
+}
+
+// DB is the baseline transactional database interface exercised by Blackout.
+//
+// Optional capabilities auto-detected on DB:
+//   - [PathDB], [ShortcutsDB], [BackupDB], [StatsDB]
 type DB interface {
 	Close() error
 	View(fn func(Tx) error) error
 	Update(fn func(Tx) error) error
 }
 
-// PathDB is an optional capability on [DB] that reports the path passed to Open.
+// Tx is the baseline transaction interface exercised by Blackout.
+//
+// Optional capabilities auto-detected on Tx:
+//   - [WritableTx]
+type Tx interface {
+	Bucket(name []byte) (Bucket, error)
+	CreateBucket(name []byte) (Bucket, error)
+	DeleteBucket(name []byte) error
+}
+
+// Bucket is the baseline bucket interface exercised by Blackout: point Get and point Put.
+//
+// Optional capabilities auto-detected on Bucket:
+//   - [Deleter], [CursorBucket], [NestedBucket], [DeleteBatchBucket], [ScannerBucket], [StatsBucket]
+type Bucket interface {
+	Get(key []byte) ([]byte, error)
+	Put(key, value []byte) error
+}
+
+// -----------------------------------------------------------------------------
+// OPTIONAL CAPABILITY INTERFACES (ALL AUTO-DETECTED AT RUNTIME)
+// -----------------------------------------------------------------------------
+
+// Deleter is an optional capability on [Bucket] or [SimpleDB] supporting single-key deletion.
+type Deleter interface {
+	Delete(key []byte) error
+}
+
+// CursorBucket is an optional capability on [Bucket] or [SimpleDB] supporting ordered cursors.
+type CursorBucket interface {
+	Cursor() (Cursor, error)
+}
+
+// Cursor is the ordered key-value cursor returned by [CursorBucket].
+type Cursor interface {
+	First() (key, value []byte, err error)
+	Last() (key, value []byte, err error)
+	Seek(key []byte) (foundKey, value []byte, err error)
+	Next() (key, value []byte, err error)
+	Prev() (key, value []byte, err error)
+}
+
+// PathDB is an optional capability on [DB] or [SimpleDB] that reports the path passed to Open.
 type PathDB interface {
 	Path() string
 }
 
 // ShortcutsDB is an optional capability on [DB] providing single-operation shortcuts
-// outside explicit View/Update transactions (enabled by [Capabilities.Shortcuts]).
+// outside explicit View/Update transactions.
 type ShortcutsDB interface {
 	Get(bucket, key []byte) ([]byte, error)
 	Put(bucket, key, value []byte) error
@@ -84,23 +155,14 @@ type ShortcutsDB interface {
 	DeleteBucket(bucket []byte) error
 }
 
-// BackupDB is an optional capability on [DB] supporting online atomic backups
-// (enabled by [Capabilities.Backup]).
+// BackupDB is an optional capability on [DB] or [SimpleDB] supporting online atomic backups.
 type BackupDB interface {
 	Backup(path string) error
 }
 
-// StatsDB is an optional capability on [DB] exposing storage and counter statistics.
+// StatsDB is an optional capability on [DB] or [SimpleDB] exposing storage and counter statistics.
 type StatsDB interface {
 	Stats() (DBStats, error)
-}
-
-// Tx is the fundamental baseline transaction interface exercised by Blackout.
-// Engines may also implement [WritableTx].
-type Tx interface {
-	Bucket(name []byte) (Bucket, error)
-	CreateBucket(name []byte) (Bucket, error)
-	DeleteBucket(name []byte) error
 }
 
 // WritableTx is an optional capability on [Tx] reporting whether the transaction is writable.
@@ -108,32 +170,20 @@ type WritableTx interface {
 	Writable() bool
 }
 
-// Bucket is the fundamental baseline bucket interface exercised by Blackout.
-// Engines may also implement optional capability interfaces:
-// [NestedBucket], [DeleteBatchBucket], [ScannerBucket], and [StatsBucket].
-type Bucket interface {
-	Get(key []byte) ([]byte, error)
-	Put(key, value []byte) error
-	Delete(key []byte) error
-	Cursor() (Cursor, error)
-}
-
-// NestedBucket is an optional capability on [Bucket] supporting buckets inside buckets
-// (enabled by [Capabilities.NestedBuckets]).
+// NestedBucket is an optional capability on [Bucket] supporting buckets inside buckets.
 type NestedBucket interface {
 	Bucket(name []byte) (Bucket, error)
 	CreateBucket(name []byte) (Bucket, error)
 	DeleteBucket(name []byte) error
 }
 
-// DeleteBatchBucket is an optional capability on [Bucket] supporting batch deletion
-// (enabled by [Capabilities.DeleteBatch]).
+// DeleteBatchBucket is an optional capability on [Bucket] supporting batch deletion.
 type DeleteBatchBucket interface {
 	DeleteBatch(keys [][]byte) error
 }
 
 // ScannerBucket is an optional capability on [Bucket] supporting callback range, prefix,
-// and reverse scans (enabled by [Capabilities.Scans]).
+// and reverse scans.
 type ScannerBucket interface {
 	ScanRange(start, end []byte, fn func(key, value []byte) error) error
 	ScanPrefix(prefix []byte, fn func(key, value []byte) error) error
@@ -145,31 +195,29 @@ type StatsBucket interface {
 	Stats() (BucketStats, error)
 }
 
-// Cursor is the fundamental ordered key-value cursor interface exercised by Blackout.
-type Cursor interface {
-	First() (key, value []byte, err error)
-	Last() (key, value []byte, err error)
-	Seek(key []byte) (foundKey, value []byte, err error)
-	Next() (key, value []byte, err error)
-	Prev() (key, value []byte, err error)
-}
-
-// Capabilities declares which optional features beyond the fundamental baseline
-// (SyncFull, single-level buckets, View/Update/Close, Get/Put/Delete/Cursor)
-// the target database supports.
-//
-// The zero value enables only the fundamental baseline.
-// Use [AllCapabilities] for engines that support every optional capability.
+// Capabilities describes which optional features Blackout exercises on a target.
+// When [Target.Capabilities] is nil (the default), Blackout detects every capability
+// automatically with [DetectCapabilities].
 type Capabilities struct {
-	// NestedBuckets enables nested buckets (requires [Bucket] to implement [NestedBucket]).
+	// Buckets enables multi-bucket CreateBucket/DeleteBucket operations.
+	// False uses a single implicit bucket ("default").
+	Buckets bool
+	// Transactions enables multi-mutation atomic Update commits, transaction aborts/rollbacks,
+	// and concurrent View readers. False runs single-key operations only.
+	Transactions bool
+	// Delete enables single-key deletion (requires [Deleter]).
+	Delete bool
+	// Cursor enables ordered cursor iteration and cursor-based recovery verification (requires [CursorBucket]).
+	Cursor bool
+	// NestedBuckets enables nested buckets (requires [NestedBucket]).
 	NestedBuckets bool
-	// DeleteBatch enables batch key deletion (requires [Bucket] to implement [DeleteBatchBucket]).
+	// DeleteBatch enables batch key deletion (requires [DeleteBatchBucket]).
 	DeleteBatch bool
-	// Scans enables ScanRange, ScanPrefix, and ScanReverse (requires [Bucket] to implement [ScannerBucket]).
+	// Scans enables ScanRange, ScanPrefix, and ScanReverse (requires [ScannerBucket]).
 	Scans bool
-	// Shortcuts enables DB.Get/Put/Delete/DeleteBucket shortcuts (requires [DB] to implement [ShortcutsDB]).
+	// Shortcuts enables DB.Get/Put/Delete/DeleteBucket shortcuts (requires [ShortcutsDB]).
 	Shortcuts bool
-	// Backup enables online backup and crash-survival checks (requires [DB] to implement [BackupDB]).
+	// Backup enables online backup and crash-survival checks (requires [BackupDB]).
 	Backup bool
 	// ReadOnly enables read-only handles and read-only crash recovery checks.
 	ReadOnly bool
@@ -192,6 +240,10 @@ type Capabilities struct {
 // AllCapabilities returns a [Capabilities] value with every optional feature enabled.
 func AllCapabilities() Capabilities {
 	return Capabilities{
+		Buckets:            true,
+		Transactions:       true,
+		Delete:             true,
+		Cursor:             true,
 		NestedBuckets:      true,
 		DeleteBatch:        true,
 		Scans:              true,
@@ -283,14 +335,15 @@ func (e Errors) withDefaults() Errors {
 }
 
 // Target connects Blackout to the database engine under test.
-// Only [Target.Open] is required; all other hooks and [Target.Capabilities] are optional.
+// Only [Target.Open] is required; all optional capabilities and hooks are detected automatically.
 type Target struct {
 	// Open opens the database at path through fsys. A new file uses mode and pageSize.
 	// Required.
 	Open func(path string, mode os.FileMode, options *Options, fsys *disk.FS, pageSize int) (DB, error)
 
-	// Capabilities declares which optional features beyond the baseline are exercised.
-	Capabilities Capabilities
+	// Capabilities optionally overrides automatic capability detection.
+	// Leave nil (the default) to let Blackout detect every capability automatically.
+	Capabilities *Capabilities
 
 	// Optional white-box and engine-specific hooks (nil disables the corresponding feature/check):
 
@@ -321,6 +374,11 @@ type Target struct {
 	BackupTempPrefix string
 	// Errors holds the target's sentinel errors. Nil fields fall back to package defaults.
 	Errors Errors
+
+	// flat is set by [SimpleTarget] for non-transactional, single-keyspace engines.
+	flat bool
+	// resolved holds the effective capabilities after detection or explicit override.
+	resolved Capabilities
 }
 
 func (t Target) normalized() Target {
@@ -328,7 +386,14 @@ func (t Target) normalized() Target {
 		t.MaxKeySize = DefaultMaxKeySize
 	}
 	t.Errors = t.Errors.withDefaults()
+	if t.Capabilities != nil {
+		t.resolved = *t.Capabilities
+	}
 	return t
+}
+
+func (t Target) caps() Capabilities {
+	return t.resolved
 }
 
 func (t Target) abandon(db DB) {

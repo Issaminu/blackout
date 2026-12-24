@@ -89,11 +89,13 @@ func (runner *runner) runReader(id int, turn <-chan struct{}, done chan<- bool) 
 				}
 				held = append(held, heldRead{op: op + " Bucket.Get", path: path, wantKey: key, value: value, want: runner.model.state[path][key]})
 				if cursor == nil && runner.work.rand.Bool() {
-					// Start a cursor in this bucket for later turns.
-					if cursor, err = bucket.Cursor(); err != nil {
-						return runner.checkCallError(op+" Cursor", err)
+					if cursorBucket, ok := bucket.(CursorBucket); ok {
+						// Start a cursor in this bucket for later turns.
+						if cursor, err = cursorBucket.Cursor(); err != nil {
+							return runner.checkCallError(op+" Cursor", err)
+						}
+						cursorPath, cursorKeys, position = path, slices.Sorted(maps.Keys(runner.model.state[path])), -1
 					}
-					cursorPath, cursorKeys, position = path, slices.Sorted(maps.Keys(runner.model.state[path])), -1
 				}
 				continue
 			}

@@ -66,7 +66,7 @@ func newRunner(target Target, seed uint64, config Config, settings Settings) *ru
 		seed:      seed,
 		config:    config,
 		settings:  settings,
-		model:     newStateModel(config.Checksums),
+		model:     newStateModelWithBuckets(config.Checksums, target.caps().Buckets || target.Open == nil),
 		traceHash: 14695981039346656037,
 		stats:     Stats{CrashesInCalls: make(map[string]int)},
 	}
@@ -76,7 +76,7 @@ func newRunner(target Target, seed uint64, config Config, settings Settings) *ru
 			runner.trace = append(runner.trace, "  "+event.String())
 		}
 	}
-	runner.work = newWorkload(seed, &runner.config, runner.config.PageSize, target.MaxKeySize)
+	runner.work = newWorkload(seed, &runner.config, runner.config.PageSize, target.MaxKeySize, target.caps().Buckets || target.Open == nil)
 	runner.crash = newCrasher(seed, &runner.config)
 	runner.checkRand = disk.NewRand(streamSeed(seed, streamCheck))
 	runner.optionsRand = disk.NewRand(streamSeed(seed, streamOptions))

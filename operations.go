@@ -103,7 +103,12 @@ func (runner *runner) runMutation(tx Tx, mutation txMutation, applied *[]txMutat
 		}
 		err = runner.checkCallError("Put", err)
 	case mutationDelete:
-		err = bucket.Delete(key)
+		deleter, ok := bucket.(Deleter)
+		if !ok {
+			runner.fail("Delete: bucket %q does not implement Deleter", mutation.path)
+			return errCheckFailed
+		}
+		err = deleter.Delete(key)
 		if want := runner.keyError(mutation.path, mutation.key); want != nil {
 			return runner.expectError("Delete", err, want)
 		}
@@ -264,7 +269,7 @@ func (runner *runner) finishCommit(op string, mark int, err error, mutations []t
 }
 
 func (runner *runner) update() {
-	mutations, abort := runner.work.newTransaction(runner.model)
+	mutations, abort := runner.work.newTransaction(runner.model, runner.target.caps().Transactions)
 	if len(mutations) == 1 && !abort && runner.work.rand.Bool() && runner.shortcut(mutations[0]) {
 		return
 	}
@@ -299,7 +304,7 @@ func (runner *runner) update() {
 // shortcut runs one change on a top-level bucket through DB.Put, DB.Delete, or DB.DeleteBucket.
 // It reports false when the change has no shortcut or the DB does not implement [ShortcutsDB].
 func (runner *runner) shortcut(mutation txMutation) bool {
-	if !runner.target.Capabilities.Shortcuts || strings.Contains(mutation.path, "/") {
+	if !runner.target.caps().Shortcuts || strings.Contains(mutation.path, "/") {
 		return false
 	}
 	shortcuts, ok := runner.db.(ShortcutsDB)
@@ -367,7 +372,7 @@ func (runner *runner) batch() {
 	callbacks := make([]*callback, runner.work.rand.Range(2, 6))
 	functions := make([]func(Tx) error, len(callbacks))
 	for index := range callbacks {
-		mutations, abort := runner.work.newTransaction(runner.model)
+		mutations, abort := runner.work.newTransaction(runner.model, runner.target.caps().Transactions)
 		item := &callback{mutations: mutations, abort: abort}
 		switch {
 		case runner.work.rand.Chance(disk.OneIn(40)):
@@ -495,13 +500,15 @@ func (runner *runner) view() {
 			}
 			held = append(held, heldRead{op: "View Bucket.Get", path: path, wantKey: key, value: value, want: runner.model.state[path][key]})
 		}
-		path := runner.work.pickBucket(runner.model)
-		bucket, err := runner.openBucketPath(tx, path)
-		if bucket == nil {
-			return err
-		}
-		if err := runner.scan(bucket, path, runner.model.state[path], &held); err != nil {
-			return err
+		if runner.target.caps().Cursor {
+			path := runner.work.pickBucket(runner.model)
+			bucket, err := runner.openBucketPath(tx, path)
+			if bucket == nil {
+				return err
+			}
+			if err := runner.scan(bucket, path, runner.model.state[path], &held); err != nil {
+				return err
+			}
 		}
 		return runner.checkHeld(held)
 	})
@@ -514,6 +521,10 @@ func (runner *runner) view() {
 // A nested bucket appears with a nil value.
 // When held is not nil, scan adds the slices that the scan returned, without a copy, for checkHeld.
 func (runner *runner) scan(bucket Bucket, path string, content map[string][]byte, held *[]heldRead) error {
+	cursorBucket, hasCursor := bucket.(CursorBucket)
+	if !hasCursor {
+		return nil
+	}
 	keys := slices.Sorted(maps.Keys(content))
 	var got, originals [][2][]byte
 	collect := func(key, value []byte) error {
@@ -526,14 +537,14 @@ func (runner *runner) scan(bucket Bucket, path string, content map[string][]byte
 		return nil
 	}
 	scanner, hasScanner := bucket.(ScannerBucket)
-	kind, start, end := runner.work.newScan(runner.target.Capabilities.Scans && hasScanner)
+	kind, start, end := runner.work.newScan(runner.target.caps().Scans && hasScanner)
 	runner.stats.Scans[kind]++
 	want := keys
 	op := scanNames[kind]
 	var err error
 	cursorWalk := func(first func(Cursor) ([]byte, []byte, error), next func(Cursor) ([]byte, []byte, error), limit int) {
 		var cursor Cursor
-		if cursor, err = bucket.Cursor(); err != nil {
+		if cursor, err = cursorBucket.Cursor(); err != nil {
 			return
 		}
 		var key, value []byte
@@ -661,11 +672,25 @@ func (runner *runner) checkClosed(db DB) {
 			runner.fail("Get after Close returned %v, want ErrDatabaseNotOpen", err)
 		}
 	}
-	if err := db.Update(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
-		runner.fail("Update after Close returned %v, want ErrDatabaseNotOpen", err)
-	}
-	if err := db.View(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
-		runner.fail("View after Close returned %v, want ErrDatabaseNotOpen", err)
+	if runner.target.caps().Transactions {
+		if err := db.Update(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
+			runner.fail("Update after Close returned %v, want ErrDatabaseNotOpen", err)
+		}
+		if err := db.View(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
+			runner.fail("View after Close returned %v, want ErrDatabaseNotOpen", err)
+		}
+	} else {
+		err := db.View(func(tx Tx) error {
+			b, err := tx.Bucket([]byte(runner.work.bucketNames[0]))
+			if err != nil {
+				return err
+			}
+			_, err = b.Get([]byte("key"))
+			return err
+		})
+		if !errors.Is(err, notOpen) {
+			runner.fail("Get after Close returned %v, want ErrDatabaseNotOpen", err)
+		}
 	}
 	if err := db.Close(); !errors.Is(err, notOpen) {
 		runner.fail("a second Close returned %v, want ErrDatabaseNotOpen", err)

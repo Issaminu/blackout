@@ -80,7 +80,7 @@ func (runner *runner) readState(db DB) (dbState, error) {
 	} else {
 		names = runner.knownTopLevelBuckets()
 	}
-	state, err := readBuckets(db, names, runner.target.BucketNames != nil, runner.target.Errors.BucketNotFound)
+	state, err := readBuckets(db, names, runner.target.BucketNames != nil, runner.work.keys, runner.target.Errors)
 	if err != nil {
 		return nil, err
 	}
@@ -112,19 +112,19 @@ func (runner *runner) knownTopLevelBuckets() []string {
 }
 
 // readBuckets reads the named top-level buckets, and every nested bucket below them, in one read transaction.
-// It checks that keys are in strictly increasing order, and that [StatsBucket.Stats] counts what the read found.
-func readBuckets(db DB, names []string, fromCatalog bool, errBucketNotFound error) (dbState, error) {
+// It checks that keys are in strictly increasing order (when CursorBucket is implemented), and that [StatsBucket.Stats] counts what the read found.
+func readBuckets(db DB, names []string, fromCatalog bool, probeKeys []string, errs Errors) (dbState, error) {
 	state := dbState{}
 	err := db.View(func(tx Tx) error {
 		for _, name := range names {
 			bucket, err := tx.Bucket([]byte(name))
 			if err != nil {
-				if !fromCatalog && errors.Is(err, errBucketNotFound) {
+				if !fromCatalog && errors.Is(err, errs.BucketNotFound) {
 					continue
 				}
 				return fmt.Errorf("open bucket %q from the catalog: %w", name, err)
 			}
-			if err := readBucket(bucket, name, state); err != nil {
+			if err := readBucket(bucket, name, state, probeKeys, errs); err != nil {
 				return err
 			}
 			if statsBucket, ok := bucket.(StatsBucket); ok {
@@ -163,11 +163,31 @@ func checkBucketStats(bucket StatsBucket, path string, state dbState) error {
 }
 
 // readBucket reads the bucket at path into state, and each nested bucket below it.
+// When bucket implements [CursorBucket], it scans every key in strictly increasing order.
+// Otherwise it probes every key in probeKeys via [Bucket.Get].
 // A nested bucket is an entry with a nil value.
-func readBucket(bucket Bucket, path string, state dbState) error {
+func readBucket(bucket Bucket, path string, state dbState, probeKeys []string, errs Errors) error {
 	content := map[string][]byte{}
 	state[path] = content
-	cursor, err := bucket.Cursor()
+	cursorBucket, ok := bucket.(CursorBucket)
+	if !ok {
+		for _, key := range probeKeys {
+			value, err := bucket.Get([]byte(key))
+			if errors.Is(err, errs.KeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("probe bucket %q key %s: %w", path, shortKey(key), err)
+			}
+			if value == nil {
+				content[key] = []byte{}
+			} else {
+				content[key] = bytes.Clone(value)
+			}
+		}
+		return nil
+	}
+	cursor, err := cursorBucket.Cursor()
 	if err != nil {
 		return fmt.Errorf("cursor of bucket %q: %w", path, err)
 	}
@@ -191,7 +211,7 @@ func readBucket(bucket Bucket, path string, state dbState) error {
 		if err != nil {
 			return fmt.Errorf("open nested bucket %x in %q: %w", key, path, err)
 		}
-		if err := readBucket(child, path+"/"+string(key), state); err != nil {
+		if err := readBucket(child, path+"/"+string(key), state, probeKeys, errs); err != nil {
 			return err
 		}
 	}

@@ -30,8 +30,9 @@ func TestStressGeneratesSyncNone(t *testing.T) {
 	stop := errors.New("stop after observing options")
 	seen := false
 	for seed := uint64(1); seed <= 32; seed++ {
+		caps := Capabilities{SyncModes: true}
 		target := Target{
-			Capabilities: Capabilities{SyncModes: true},
+			Capabilities: &caps,
 			Open: func(_ string, _ os.FileMode, options *Options, _ *disk.FS, _ int) (DB, error) {
 				seen = seen || options.Synchronous == SyncNone
 				return nil, stop

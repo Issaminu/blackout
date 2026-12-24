@@ -29,13 +29,13 @@ var errStopScan = errors.New("blackout scan callback stops the scan")
 // contracts checks one API promise.
 // The checks change no committed data, so the model does not change.
 func (runner *runner) contracts() {
-	caps := runner.target.Capabilities
+	caps := runner.target.caps()
 	var check contract
 	if caps.CursorInvalidation && caps.Scans {
 		check = contract(runner.work.rand.IntN(int(contractCount)))
 	} else {
 		enabled := []contract{contractWriteInView, contractClosedTx, contractKeyLimits, contractPanicInUpdate, contractGoexitInUpdate}
-		if caps.CursorInvalidation {
+		if caps.CursorInvalidation && caps.Cursor {
 			enabled = append(enabled, contractCursorInvalidated)
 		}
 		if caps.Scans {
@@ -100,8 +100,10 @@ func (runner *runner) checkWriteInView() {
 		if err := bucket.Put([]byte("key"), []byte("value")); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("Put in View returned %v, want ErrTxNotWritable", err)
 		}
-		if err := bucket.Delete([]byte("key")); !errors.Is(err, errs.TxNotWritable) {
-			runner.fail("Delete in View returned %v, want ErrTxNotWritable", err)
+		if deleter, ok := bucket.(Deleter); ok {
+			if err := deleter.Delete([]byte("key")); !errors.Is(err, errs.TxNotWritable) {
+				runner.fail("Delete in View returned %v, want ErrTxNotWritable", err)
+			}
 		}
 		if batchBucket, ok := bucket.(DeleteBatchBucket); ok {
 			if err := batchBucket.DeleteBatch([][]byte{[]byte("key")}); !errors.Is(err, errs.TxNotWritable) {
@@ -168,7 +170,11 @@ func (runner *runner) checkCursorInvalidated() {
 		if bucket == nil {
 			return err
 		}
-		cursor, err := bucket.Cursor()
+		cursorBucket, ok := bucket.(CursorBucket)
+		if !ok {
+			return errAbort
+		}
+		cursor, err := cursorBucket.Cursor()
 		if err := runner.checkCallError("Cursor", err); err != nil {
 			return err
 		}
@@ -287,16 +293,29 @@ func (runner *runner) checkKeyLimits() {
 			return errAbort
 		}
 		tooLarge := bytes.Repeat([]byte{'k'}, runner.target.MaxKeySize+1)
-		for _, test := range []struct {
+		checks := []struct {
 			name string
 			err  error
 			want error
 		}{
 			{"Put with an empty key", bucket.Put(nil, []byte("value")), errs.KeyRequired},
-			{"Delete with an empty key", bucket.Delete(nil), errs.KeyRequired},
 			{"Put with a key over MaxKeySize", bucket.Put(tooLarge, []byte("value")), errs.KeyTooLarge},
-			{"Delete with a key over MaxKeySize", bucket.Delete(tooLarge), errs.KeyTooLarge},
-		} {
+		}
+		if deleter, ok := bucket.(Deleter); ok {
+			checks = append(checks,
+				struct {
+					name string
+					err  error
+					want error
+				}{"Delete with an empty key", deleter.Delete(nil), errs.KeyRequired},
+				struct {
+					name string
+					err  error
+					want error
+				}{"Delete with a key over MaxKeySize", deleter.Delete(tooLarge), errs.KeyTooLarge},
+			)
+		}
+		for _, test := range checks {
 			if !errors.Is(test.err, test.want) && !runner.explained(test.err) {
 				runner.fail("%s returned %v, want %v", test.name, test.err, test.want)
 			}
@@ -320,7 +339,7 @@ func (runner *runner) checkKeyLimits() {
 
 // panicChanges returns a transaction to run before a panic or a Goexit.
 func (runner *runner) panicChanges() []txMutation {
-	mutations, _ := runner.work.newTransaction(runner.model)
+	mutations, _ := runner.work.newTransaction(runner.model, runner.target.caps().Transactions)
 	return mutations
 }
 

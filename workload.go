@@ -25,13 +25,17 @@ type workload struct {
 	pageSize    int
 }
 
-func newWorkload(seed uint64, config *Config, pageSize, maxKeySize int) *workload {
+func newWorkload(seed uint64, config *Config, pageSize, maxKeySize int, buckets bool) *workload {
 	if maxKeySize <= 0 {
 		maxKeySize = DefaultMaxKeySize
 	}
 	work := &workload{rand: disk.NewRand(streamSeed(seed, streamWorkload)), config: config, pageSize: pageSize}
-	for index := range config.BucketCount {
-		work.bucketNames = append(work.bucketNames, fmt.Sprintf("bucket-%d", index))
+	if buckets {
+		for index := range config.BucketCount {
+			work.bucketNames = append(work.bucketNames, fmt.Sprintf("bucket-%d", index))
+		}
+	} else {
+		work.bucketNames = []string{defaultBucketName}
 	}
 	work.keys = make([]string, config.KeyCount)
 	prefix := make([]byte, work.rand.Range(50, 500))
@@ -72,9 +76,9 @@ func (work *workload) nextOperation(weights []uint64) operation {
 
 // newTransaction returns the changes of one write callback, and whether the callback aborts after them.
 // A transaction can be empty, or hold thousands of changes.
-func (work *workload) newTransaction(model *stateModel) ([]txMutation, bool) {
+func (work *workload) newTransaction(model *stateModel, allowEmpty bool) ([]txMutation, bool) {
 	count := work.rand.Range(1, work.config.MaxMutations)
-	if work.rand.Chance(disk.OneIn(30)) {
+	if allowEmpty && work.rand.Chance(disk.OneIn(30)) {
 		count = 0
 	}
 	mutations := make([]txMutation, count)

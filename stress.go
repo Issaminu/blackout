@@ -52,13 +52,27 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 		settings.Operations = 300
 	}
 	target = target.normalized()
+	if target.Capabilities == nil {
+		target.resolved = Capabilities{
+			Buckets:           !target.flat,
+			Transactions:      !target.flat,
+			Backup:            true,
+			SyncModes:         target.CheckpointCount != nil,
+			DataPageChecksums: target.DataPageChecksums != nil,
+		}
+	}
 	rand := disk.NewRand(streamSeed(seed, streamConfig))
+	keysPerClient := stressKeys
+	if !target.caps().Transactions {
+		keysPerClient = 1
+	}
 	run := &stressRun{
-		target:    target,
-		seed:      seed,
-		clients:   settings.Clients,
-		started:   make([]atomic.Int64, settings.Clients),
-		completed: make([]atomic.Int64, settings.Clients),
+		target:        target,
+		seed:          seed,
+		clients:       settings.Clients,
+		keysPerClient: keysPerClient,
+		started:       make([]atomic.Int64, settings.Clients),
+		completed:     make([]atomic.Int64, settings.Clients),
 	}
 	run.options = &Options{
 		Synchronous:              [...]Sync{SyncFull, SyncNormal, SyncNone}[rand.Weighted([]uint64{3, 1, 1})],
@@ -66,10 +80,10 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 		CheckpointThresholdBytes: [...]uint64{1, 64 << 10, 0}[rand.IntN(3)],
 		DataPageChecksums:        rand.Bool(),
 	}
-	if !target.Capabilities.SyncModes {
+	if !target.caps().SyncModes {
 		run.options.Synchronous = SyncFull
 	}
-	if !target.Capabilities.DataPageChecksums {
+	if !target.caps().DataPageChecksums {
 		run.options.DataPageChecksums = false
 	}
 	run.pageSize = [...]int{4096, 16384}[rand.IntN(2)]
@@ -108,18 +122,33 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 
 // stressRun is one stress run.
 type stressRun struct {
-	target    Target
-	seed      uint64
-	name      string
-	clients   int
-	options   *Options
-	pageSize  int
-	fsys      *disk.FS
-	db        DB
-	started   []atomic.Int64 // commits that each client started
-	completed []atomic.Int64 // commits that returned success
-	mu        sync.Mutex
-	failure   error
+	target        Target
+	seed          uint64
+	name          string
+	clients       int
+	keysPerClient int
+	options       *Options
+	pageSize      int
+	fsys          *disk.FS
+	db            DB
+	started       []atomic.Int64 // commits that each client started
+	completed     []atomic.Int64 // commits that returned success
+	mu            sync.Mutex
+	failure       error
+}
+
+func (run *stressRun) bucketName(client int) []byte {
+	if !run.target.caps().Buckets {
+		return []byte(defaultBucketName)
+	}
+	return stressBucket(client)
+}
+
+func (run *stressRun) keyName(client, key int) []byte {
+	if !run.target.caps().Buckets {
+		return fmt.Appendf(nil, "client-%d/key-%d", client, key)
+	}
+	return stressKey(key)
 }
 
 // fail records the first failure. Every goroutine stops soon after it.
@@ -162,12 +191,18 @@ func (run *stressRun) setup() error {
 	run.db = db
 	return db.Update(func(tx Tx) error {
 		for client := range run.clients {
-			bucket, err := tx.CreateBucket(stressBucket(client))
+			var bucket Bucket
+			var err error
+			if run.target.caps().Buckets {
+				bucket, err = tx.CreateBucket(run.bucketName(client))
+			} else {
+				bucket, err = tx.Bucket(run.bucketName(client))
+			}
 			if err != nil {
 				return err
 			}
-			for key := range stressKeys {
-				if err := bucket.Put(stressKey(key), stressValue(client, 0, key)); err != nil {
+			for key := range run.keysPerClient {
+				if err := bucket.Put(run.keyName(client, key), stressValue(client, 0, key)); err != nil {
 					return err
 				}
 			}
@@ -222,7 +257,7 @@ func (run *stressRun) client(client, operations int) {
 		case 2:
 			run.readBucket(client, rand.IntN(run.clients), lastSeen)
 		case 3:
-			run.get(client, rand.IntN(run.clients), rand.IntN(stressKeys), lastSeen)
+			run.get(client, rand.IntN(run.clients), rand.IntN(run.keysPerClient), lastSeen)
 		case 4:
 			if statsDB, ok := run.db.(StatsDB); ok {
 				if _, err := statsDB.Stats(); err != nil {
@@ -245,12 +280,12 @@ func (run *stressRun) client(client, operations int) {
 func (run *stressRun) write(client int) error {
 	commit := run.started[client].Add(1)
 	err := run.db.Update(func(tx Tx) error {
-		bucket, err := tx.Bucket(stressBucket(client))
+		bucket, err := tx.Bucket(run.bucketName(client))
 		if err != nil {
 			return err
 		}
-		for key := range stressKeys {
-			if err := bucket.Put(stressKey(key), stressValue(client, commit, key)); err != nil {
+		for key := range run.keysPerClient {
+			if err := bucket.Put(run.keyName(client, key), stressValue(client, commit, key)); err != nil {
 				return err
 			}
 		}
@@ -266,12 +301,12 @@ func (run *stressRun) write(client int) error {
 func (run *stressRun) readOwn(client int) {
 	want := run.completed[client].Load()
 	err := run.db.View(func(tx Tx) error {
-		bucket, err := tx.Bucket(stressBucket(client))
+		bucket, err := tx.Bucket(run.bucketName(client))
 		if err != nil {
 			return err
 		}
-		for key := range stressKeys {
-			value, err := bucket.Get(stressKey(key))
+		for key := range run.keysPerClient {
+			value, err := bucket.Get(run.keyName(client, key))
 			if err != nil {
 				return err
 			}
@@ -295,21 +330,42 @@ func (run *stressRun) readBucket(client, other int, lastSeen []int64) {
 	low := run.completed[other].Load()
 	seen := int64(-1)
 	err := run.db.View(func(tx Tx) error {
-		bucket, err := tx.Bucket(stressBucket(other))
+		bucket, err := tx.Bucket(run.bucketName(other))
 		if err != nil {
 			return err
 		}
-		cursor, err := bucket.Cursor()
-		if err != nil {
-			return err
-		}
-		key := 0
-		for name, value, err := cursor.First(); name != nil || err != nil; name, value, err = cursor.Next() {
+		if cursorBucket, ok := bucket.(CursorBucket); ok && run.target.caps().Buckets {
+			cursor, err := cursorBucket.Cursor()
 			if err != nil {
 				return err
 			}
-			if key >= stressKeys || !bytes.Equal(name, stressKey(key)) {
-				return fmt.Errorf("scan entry %d is key %q", key, name)
+			key := 0
+			for name, value, err := cursor.First(); name != nil || err != nil; name, value, err = cursor.Next() {
+				if err != nil {
+					return err
+				}
+				if key >= run.keysPerClient || !bytes.Equal(name, run.keyName(other, key)) {
+					return fmt.Errorf("scan entry %d is key %q", key, name)
+				}
+				commit, err := stressCommit(value, other, key)
+				if err != nil {
+					return err
+				}
+				if seen >= 0 && commit != seen {
+					return fmt.Errorf("one View shows commit %d for key %d and commit %d for an earlier key: a commit is visible in part", commit, key, seen)
+				}
+				seen = commit
+				key++
+			}
+			if key != run.keysPerClient {
+				return fmt.Errorf("the scan returned %d keys, want %d", key, run.keysPerClient)
+			}
+			return nil
+		}
+		for key := range run.keysPerClient {
+			value, err := bucket.Get(run.keyName(other, key))
+			if err != nil {
+				return err
 			}
 			commit, err := stressCommit(value, other, key)
 			if err != nil {
@@ -319,10 +375,6 @@ func (run *stressRun) readBucket(client, other int, lastSeen []int64) {
 				return fmt.Errorf("one View shows commit %d for key %d and commit %d for an earlier key: a commit is visible in part", commit, key, seen)
 			}
 			seen = commit
-			key++
-		}
-		if key != stressKeys {
-			return fmt.Errorf("the scan returned %d keys, want %d", key, stressKeys)
 		}
 		return nil
 	})
@@ -340,14 +392,14 @@ func (run *stressRun) get(client, other, key int, lastSeen []int64) {
 	var value []byte
 	var err error
 	if shortcuts, ok := run.db.(ShortcutsDB); ok {
-		value, err = shortcuts.Get(stressBucket(other), stressKey(key))
+		value, err = shortcuts.Get(run.bucketName(other), run.keyName(other, key))
 	} else {
 		err = run.db.View(func(tx Tx) error {
-			bucket, err := tx.Bucket(stressBucket(other))
+			bucket, err := tx.Bucket(run.bucketName(other))
 			if err != nil {
 				return err
 			}
-			v, err := bucket.Get(stressKey(key))
+			v, err := bucket.Get(run.keyName(other, key))
 			if err != nil {
 				return err
 			}
@@ -386,7 +438,7 @@ func (run *stressRun) checkBounds(client, other int, commit, low, high int64, la
 // backup makes a backup and checks it: one consistent state inside the bounds of the history.
 // Only client 0 makes backups, so they do not pile up.
 func (run *stressRun) backup(client, operation int) {
-	if client != 0 || !run.target.Capabilities.Backup {
+	if client != 0 || !run.target.caps().Backup {
 		return
 	}
 	backupDB, ok := run.db.(BackupDB)
@@ -416,13 +468,13 @@ func (run *stressRun) backup(client, operation int) {
 	defer backup.Close()
 	err = backup.View(func(tx Tx) error {
 		for other := range run.clients {
-			bucket, err := tx.Bucket(stressBucket(other))
+			bucket, err := tx.Bucket(run.bucketName(other))
 			if err != nil {
 				return err
 			}
 			seen := int64(-1)
-			for key := range stressKeys {
-				value, err := bucket.Get(stressKey(key))
+			for key := range run.keysPerClient {
+				value, err := bucket.Get(run.keyName(other, key))
 				if err != nil {
 					return err
 				}
@@ -479,11 +531,21 @@ func (run *stressRun) closeDuringWork() {
 		return
 	}
 	if shortcuts, ok := run.db.(ShortcutsDB); ok {
-		if _, err := shortcuts.Get(stressBucket(0), stressKey(0)); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
+		if _, err := shortcuts.Get(run.bucketName(0), run.keyName(0, 0)); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
 			run.fail("DB.Get after Close returned %v, want ErrDatabaseNotOpen", err)
 		}
-	} else if err := run.db.View(func(Tx) error { return nil }); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
-		run.fail("DB.View after Close returned %v, want ErrDatabaseNotOpen", err)
+	} else {
+		err := run.db.View(func(tx Tx) error {
+			b, err := tx.Bucket(run.bucketName(0))
+			if err != nil {
+				return err
+			}
+			_, err = b.Get(run.keyName(0, 0))
+			return err
+		})
+		if !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
+			run.fail("DB.View after Close returned %v, want ErrDatabaseNotOpen", err)
+		}
 	}
 }
 
@@ -497,13 +559,13 @@ func (run *stressRun) verifyFinal(stage string) {
 	defer db.Close()
 	err = db.View(func(tx Tx) error {
 		for client := range run.clients {
-			bucket, err := tx.Bucket(stressBucket(client))
+			bucket, err := tx.Bucket(run.bucketName(client))
 			if err != nil {
 				return err
 			}
 			want := run.completed[client].Load()
-			for key := range stressKeys {
-				value, err := bucket.Get(stressKey(key))
+			for key := range run.keysPerClient {
+				value, err := bucket.Get(run.keyName(client, key))
 				if err != nil {
 					return err
 				}

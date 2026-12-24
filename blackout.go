@@ -62,9 +62,10 @@ const (
 
 // Result describes one run.
 type Result struct {
-	Seed   uint64
-	Config Config
-	Stats  Stats
+	Seed         uint64
+	Capabilities Capabilities
+	Config       Config
+	Stats        Stats
 	// TraceHash is a hash of every step and storage decision. Two runs of one seed must have the same hash.
 	TraceHash uint64
 	// Trace holds every step and storage event when [Settings.KeepTrace] is set.
@@ -83,6 +84,11 @@ func Run(target Target, seed uint64, settings Settings) Result {
 		settings.StepTimeout = DefaultStepTimeout
 	}
 	target = target.normalized()
+	if target.Capabilities == nil {
+		guardTimeout(seed, 0, settings.StepTimeout, func() {
+			target.resolved = DetectCapabilities(target)
+		})
+	}
 	config := newConfig(seed)
 	applyCapabilities(&config, target)
 	if settings.Change != nil {
@@ -91,11 +97,12 @@ func Run(target Target, seed uint64, settings Settings) Result {
 	runner := newRunner(target, seed, config, settings)
 	err := runner.run()
 	return Result{
-		Seed:      seed,
-		Config:    runner.config,
-		Stats:     runner.stats,
-		TraceHash: runner.traceHash ^ runner.fsys.TraceHash()*31 ^ runner.model.hash*17,
-		Trace:     runner.trace,
-		Err:       err,
+		Seed:         seed,
+		Capabilities: target.resolved,
+		Config:       runner.config,
+		Stats:        runner.stats,
+		TraceHash:    runner.traceHash ^ runner.fsys.TraceHash()*31 ^ runner.model.hash*17,
+		Trace:        runner.trace,
+		Err:          err,
 	}
 }

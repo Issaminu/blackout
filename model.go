@@ -134,7 +134,14 @@ type stateModel struct {
 
 // newStateModel returns a model whose state 0 is a new database with the given checksum mode.
 func newStateModel(checksums bool) *stateModel {
+	return newStateModelWithBuckets(checksums, true)
+}
+
+func newStateModelWithBuckets(checksums, buckets bool) *stateModel {
 	state := dbState{metaPath: {checksumsKey: checksumsValue(checksums)}}
+	if !buckets {
+		state[defaultBucketName] = map[string][]byte{}
+	}
 	hash := stateHash(state)
 	return &stateModel{state: state, hash: hash, floorHash: hash, past: []uint64{hash}}
 }

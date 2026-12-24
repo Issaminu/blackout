@@ -439,12 +439,163 @@ func (c *baselineCursor) Prev() ([]byte, []byte, error) {
 	return c.current()
 }
 
+// simpleMinimalDB implements ONLY SimpleDB: Close, Get, Put (4 functions total with openSimpleMinimalDB).
+type simpleMinimalDB struct {
+	inner *baselineDB
+}
+
+var _ SimpleDB = (*simpleMinimalDB)(nil)
+
+func openSimpleMinimalDB(path string, mode os.FileMode, opts *Options, fsys *disk.FS, pageSize int) (SimpleDB, error) {
+	raw, err := openBaselineDB(path, mode, opts, fsys, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	db := raw.(*baselineDB)
+	if _, ok := db.buckets[defaultBucketName]; !ok {
+		db.buckets[defaultBucketName] = make(map[string][]byte)
+	}
+	return &simpleMinimalDB{inner: db}, nil
+}
+
+func (db *simpleMinimalDB) Close() error { return db.inner.Close() }
+
+func (db *simpleMinimalDB) Get(key []byte) ([]byte, error) {
+	var out []byte
+	err := db.inner.View(func(tx Tx) error {
+		b, err := tx.Bucket([]byte(defaultBucketName))
+		if err != nil {
+			return err
+		}
+		v, err := b.Get(key)
+		if err != nil {
+			return err
+		}
+		out = bytes.Clone(v)
+		return nil
+	})
+	return out, err
+}
+
+func (db *simpleMinimalDB) Put(key, value []byte) error {
+	return db.inner.Update(func(tx Tx) error {
+		b, err := tx.Bucket([]byte(defaultBucketName))
+		if err != nil {
+			return err
+		}
+		return b.Put(key, value)
+	})
+}
+
+// simpleWithDeleteCursorDB embeds simpleMinimalDB and adds optional Delete and Cursor.
+type simpleWithDeleteCursorDB struct {
+	*simpleMinimalDB
+}
+
+var (
+	_ SimpleDB     = (*simpleWithDeleteCursorDB)(nil)
+	_ Deleter      = (*simpleWithDeleteCursorDB)(nil)
+	_ CursorBucket = (*simpleWithDeleteCursorDB)(nil)
+)
+
+func openSimpleWithDeleteCursorDB(path string, mode os.FileMode, opts *Options, fsys *disk.FS, pageSize int) (SimpleDB, error) {
+	raw, err := openSimpleMinimalDB(path, mode, opts, fsys, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return &simpleWithDeleteCursorDB{simpleMinimalDB: raw.(*simpleMinimalDB)}, nil
+}
+
+func (db *simpleWithDeleteCursorDB) Delete(key []byte) error {
+	return db.inner.Update(func(tx Tx) error {
+		b, err := tx.Bucket([]byte(defaultBucketName))
+		if err != nil {
+			return err
+		}
+		return b.(Deleter).Delete(key)
+	})
+}
+
+func (db *simpleWithDeleteCursorDB) Cursor() (Cursor, error) {
+	var cur Cursor
+	err := db.inner.View(func(tx Tx) error {
+		b, err := tx.Bucket([]byte(defaultBucketName))
+		if err != nil {
+			return err
+		}
+		var err2 error
+		cur, err2 = b.(CursorBucket).Cursor()
+		return err2
+	})
+	return cur, err
+}
+
+// TestSimpleMinimalTargetAutoDetectsAndRuns proves that a flat 4-function KV store
+// (Open, Close, Get, Put) with zero optional interfaces and zero configuration flags
+// auto-detects its baseline capabilities and passes deterministic simulation + Stress.
+func TestSimpleMinimalTargetAutoDetectsAndRuns(t *testing.T) {
+	minimal := SimpleTarget(openSimpleMinimalDB)
+	caps := DetectCapabilities(minimal)
+	if caps != (Capabilities{}) {
+		t.Fatalf("4-function SimpleDB detected unexpected capabilities: %+v", caps)
+	}
+	for seed := uint64(1); seed <= 6; seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			result := Run(minimal, seed, Settings{
+				Steps: 35,
+				Change: func(cfg *Config) {
+					cfg.ValueWeights = []uint64{80, 20, 0, 0}
+				},
+			})
+			if result.Err != nil {
+				t.Fatal(result.Err)
+			}
+			if result.Capabilities != (Capabilities{}) {
+				t.Fatalf("result capabilities: %+v, want zero", result.Capabilities)
+			}
+			if result.Stats.Commits == 0 || result.Stats.Recoveries == 0 {
+				t.Fatalf("seed %d did not exercise commits/recoveries: %+v", seed, result.Stats)
+			}
+		})
+	}
+	if err := Stress(minimal, 1, StressSettings{Clients: 3, Operations: 25}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSimpleTargetAutoDetectsDeleteAndCursor proves that adding Delete and Cursor
+// to a SimpleDB is detected automatically with zero config changes.
+func TestSimpleTargetAutoDetectsDeleteAndCursor(t *testing.T) {
+	target := SimpleTarget(openSimpleWithDeleteCursorDB)
+	caps := DetectCapabilities(target)
+	want := Capabilities{Delete: true, Cursor: true}
+	if caps != want {
+		t.Fatalf("detected capabilities: got %+v, want %+v", caps, want)
+	}
+	result := Run(target, 1, Settings{
+		Steps: 40,
+		Change: func(cfg *Config) {
+			cfg.ValueWeights = []uint64{80, 20, 0, 0}
+		},
+	})
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if result.Stats.Mutations[mutationDelete] == 0 {
+		t.Fatal("auto-detected Delete capability was not exercised")
+	}
+}
+
 // TestBaselineTargetRunsDeterministicSimulation proves that an engine implementing
-// ONLY the fundamental baseline (Target{Open: ...}, 3-method DB, 3-method Tx,
-// 4-method Bucket, 5-method Cursor, zero Capabilities, zero optional hooks) runs
-// full deterministic crash, power-failure, I/O-fault, and liveness simulation.
+// transactional DB/Tx/Bucket/Cursor with zero configuration flags auto-detects its
+// capabilities and runs full deterministic crash, power-failure, I/O-fault, and liveness simulation.
 func TestBaselineTargetRunsDeterministicSimulation(t *testing.T) {
 	minimal := Target{Open: openBaselineDB}
+	caps := DetectCapabilities(minimal)
+	want := Capabilities{Buckets: true, Transactions: true, Delete: true, Cursor: true}
+	if caps != want {
+		t.Fatalf("detected capabilities: got %+v, want %+v", caps, want)
+	}
 	for seed := uint64(1); seed <= 8; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			result := Run(minimal, seed, Settings{

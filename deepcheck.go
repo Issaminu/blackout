@@ -45,7 +45,7 @@ func (runner *runner) checkAfterStep() {
 // When WAL capability is enabled, the WAL lives next to the main file, also when Open got a symbolic link, and it has the mode of the main file.
 func (runner *runner) checkFiles() {
 	names := []string{runner.realPath}
-	if runner.target.Capabilities.WAL {
+	if runner.target.caps().WAL {
 		names = append(names, runner.realPath+"-wal")
 	}
 	for _, name := range names {
@@ -53,7 +53,7 @@ func (runner *runner) checkFiles() {
 			runner.fail("%s has mode %o, want %o", name, perm, runner.config.FileMode)
 		}
 	}
-	if runner.target.Capabilities.WAL && runner.config.PathMode == pathSymlink {
+	if runner.target.caps().WAL && runner.config.PathMode == pathSymlink {
 		if _, exists := runner.fsys.FileSize(simDir + "/link-wal"); exists {
 			runner.fail("a WAL exists next to the symbolic link, not next to the main file")
 		}
@@ -88,13 +88,13 @@ func (runner *runner) checkStats() {
 		runner.fail("DB.Stats: PageSize is %d, want %d", stats.PageSize, runner.work.pageSize)
 	case stats.FileSize != mainSize:
 		runner.fail("DB.Stats: FileSize is %d, but the main file has %d bytes", stats.FileSize, mainSize)
-	case runner.target.Capabilities.WAL && stats.WALSize != walSize:
+	case runner.target.caps().WAL && stats.WALSize != walSize:
 		runner.fail("DB.Stats: WALSize is %d, but the WAL file has %d bytes", stats.WALSize, walSize)
 	case runner.target.CheckpointCount != nil && stats.CheckpointCount != runner.target.checkpointCount(runner.db):
 		runner.fail("DB.Stats: CheckpointCount is %d, but the WAL counts %d", stats.CheckpointCount, runner.target.checkpointCount(runner.db))
-	case runner.target.Capabilities.WAL && stats.CheckpointThresholdBytes != runner.checkpointThreshold():
+	case runner.target.caps().WAL && stats.CheckpointThresholdBytes != runner.checkpointThreshold():
 		runner.fail("DB.Stats: CheckpointThresholdBytes is %d, want %d for %s", stats.CheckpointThresholdBytes, runner.checkpointThreshold(), runner.session)
-	case runner.target.Capabilities.WAL && stats.WALPageCount == 0 && stats.WALSize == 0 && stats.FileSize != stats.DataSize:
+	case runner.target.caps().WAL && stats.WALPageCount == 0 && stats.WALSize == 0 && stats.FileSize != stats.DataSize:
 		runner.fail("DB.Stats: with an empty WAL, FileSize %d differs from DataSize %d", stats.FileSize, stats.DataSize)
 	}
 	runner.checkFiles()
@@ -271,7 +271,11 @@ func applyMutation(tx Tx, mutation txMutation) error {
 	case mutationPut:
 		return bucket.Put([]byte(mutation.key), mutation.value)
 	case mutationDelete:
-		return bucket.Delete([]byte(mutation.key))
+		deleter, ok := bucket.(Deleter)
+		if !ok {
+			return fmt.Errorf("bucket %q does not implement Deleter", mutation.path)
+		}
+		return deleter.Delete([]byte(mutation.key))
 	case mutationDeleteBatch:
 		batchBucket, ok := bucket.(DeleteBatchBucket)
 		if !ok {
@@ -309,7 +313,10 @@ func openBucket(tx Tx, path string) (Bucket, error) {
 // guard runs fn under the step time limit.
 // A step over the limit prints every goroutine stack and stops the process, because a hung call cannot be stopped from outside.
 func (runner *runner) guard(fn func()) {
-	seed, step, limit := runner.seed, runner.step, runner.settings.StepTimeout
+	guardTimeout(runner.seed, runner.step, runner.settings.StepTimeout, fn)
+}
+
+func guardTimeout(seed uint64, step int, limit time.Duration, fn func()) {
 	timer := time.AfterFunc(limit, func() {
 		stacks := make([]byte, 16<<20)
 		stacks = stacks[:runtime.Stack(stacks, true)]
