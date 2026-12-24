@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // StressSettings are the knobs of one stress run.

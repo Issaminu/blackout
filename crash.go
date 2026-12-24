@@ -1,6 +1,6 @@
 package blackout
 
-import "github.com/Issaminu/kvlite/internal/blackout/disk"
+import "github.com/Issaminu/blackout/disk"
 
 // crasher is the crash generator. It plays the machine.
 // It decides when the process crashes, inside which call, and whether a crash is a power failure.

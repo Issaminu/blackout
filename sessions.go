@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // An application can change its options between opens, for example after an upgrade.

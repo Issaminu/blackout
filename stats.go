@@ -1,6 +1,6 @@
 package blackout
 
-import "github.com/Issaminu/kvlite/internal/blackout/disk"
+import "github.com/Issaminu/blackout/disk"
 
 // Stats counts what one or more runs reached.
 // The coverage test requires that the default seeds reach every important case.

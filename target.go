@@ -5,7 +5,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // DefaultMaxKeySize is the default maximum key length in bytes when [Target.MaxKeySize] is zero.

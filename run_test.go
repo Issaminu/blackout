@@ -3,7 +3,7 @@ package blackout
 import (
 	"testing"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 type stubDB struct{ DB }

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // TestReadCorruptionNeedsFixedChecksums requires read corruption only in a run whose data pages keep their checksums for the whole run.

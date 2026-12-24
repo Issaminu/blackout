@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // The checks in this file run after each step of a working handle.

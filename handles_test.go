@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // TestKeepBackupDiscardsTheBackupThatItDoesNotKeep requires that only the kept backup stays on the simulated storage.

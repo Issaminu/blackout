@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 func TestSessionFaultPolicyKeepsFaultsInEveryMode(t *testing.T) {

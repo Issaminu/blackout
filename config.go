@@ -5,7 +5,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // operation is one kind of workload step.

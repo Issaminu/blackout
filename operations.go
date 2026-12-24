@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 )
 
 // errAbort is the error that a callback returns on purpose to abort its transaction.
