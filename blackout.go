@@ -1,7 +1,7 @@
-// Package blackout is KVLite's deterministic simulation test.
+// Package blackout provides deterministic simulation testing for Go key/value storage engines.
 //
 // One seed selects a configuration, a workload, every crash, and every storage decision.
-// KVLite runs on the simulated storage of package disk, which can crash the process, cut the power, and tear or lose unsynced writes.
+// The engine under test runs on the simulated storage of package disk, which can crash the process, cut the power, and tear or lose unsynced writes.
 // A model holds the expected state and every older state that recovery can still return.
 //
 // One run has two phases, like TigerBeetle's VOPR:

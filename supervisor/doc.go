@@ -1,4 +1,4 @@
-// Command supervisor is the autonomous runner of Blackout, KVLite's deterministic simulation test.
+// Command supervisor is the autonomous runner for Blackout deterministic simulation tests.
 //
 // The supervisor compiles the test binary of the root package once for each commit.
 // Then it runs random seeds without end, each in its own process, and keeps a log of the failures.

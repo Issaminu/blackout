@@ -1,4 +1,4 @@
-// Package disk is the simulated storage of Blackout, KVLite's deterministic simulation test.
+// Package disk provides deterministic simulated storage for Blackout.
 //
 // Each file has two views.
 // The cache view holds every completed write, like the operating-system page cache.
