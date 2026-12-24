@@ -156,7 +156,7 @@ func (runner *runner) run() (err error) {
 			runner.fail("panic: %v", value)
 		}
 		if runner.db != nil {
-			runner.target.Abandon(runner.db)
+			runner.target.abandon(runner.db)
 			runner.db = nil
 		}
 		if runner.memory != nil {
@@ -282,7 +282,7 @@ func (runner *runner) updateFloor() {
 	if runner.tainted {
 		runner.clearTaint()
 		// A checkpoint up to now either moved the floor here, or ran while the storage was tainted, so it must not move the floor again later.
-		runner.checkpointCount = runner.target.CheckpointCount(runner.db)
+		runner.checkpointCount = runner.target.checkpointCount(runner.db)
 		return
 	}
 	switch runner.session.sync {
@@ -291,7 +291,7 @@ func (runner *runner) updateFloor() {
 		runner.model.setFloor()
 	case SyncNormal:
 		// A completed checkpoint syncs the WAL and the main file.
-		if count := runner.target.CheckpointCount(runner.db); count > runner.checkpointCount {
+		if count := runner.target.checkpointCount(runner.db); count > runner.checkpointCount {
 			runner.checkpointCount = count
 			runner.model.setFloor()
 		}
@@ -356,7 +356,7 @@ func (runner *runner) recoverCrash() {
 		runner.stats.CrashesInCalls[kind]++
 	}
 	if runner.db != nil {
-		runner.target.Abandon(runner.db)
+		runner.target.abandon(runner.db)
 		runner.db = nil
 	}
 	runner.stopped = false
@@ -423,14 +423,14 @@ func (runner *runner) openAndVerify(afterCrash bool) {
 	}
 	// Recovery can checkpoint inside Open.
 	// Only a later checkpoint makes later commits durable.
-	runner.checkpointCount = runner.target.CheckpointCount(runner.db)
+	runner.checkpointCount = runner.target.checkpointCount(runner.db)
 	runner.lastStats = nil
 	runner.verify(afterCrash)
 	if runner.failure == nil {
 		runner.resetMemory()
 		if runner.session.sync == SyncNone {
 			checksumMode := 0
-			if runner.target.DataPageChecksums(runner.db) {
+			if runner.target.DataPageChecksums != nil && runner.target.DataPageChecksums(runner.db) {
 				checksumMode = 1
 			}
 			runner.stats.SyncNoneSessions[checksumMode]++

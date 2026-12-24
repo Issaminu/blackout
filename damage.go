@@ -33,7 +33,7 @@ func (runner *runner) probeDamage(afterCrash bool) {
 		var state dbState
 		state, err = runner.readState(db)
 		if err == nil {
-			err = runner.target.CheckPages(db)
+			err = runner.target.checkPages(db)
 		}
 		if err == nil {
 			lowest, allowBranches := runner.allowedStates(afterCrash)
@@ -45,7 +45,7 @@ func (runner *runner) probeDamage(afterCrash bool) {
 			}
 		}
 		// The probe handle ends like a crashed process, so it writes nothing more.
-		runner.target.Abandon(db)
+		runner.target.abandon(db)
 	}
 	if err != nil {
 		runner.stats.DamageDetected++

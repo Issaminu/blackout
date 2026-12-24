@@ -200,8 +200,13 @@ const (
 var scanNames = [scanKindCount]string{"cursor forward", "cursor backward", "ScanReverse", "ScanRange", "ScanPrefix", "Seek and Next"}
 
 // newScan picks a scan kind and its bounds.
-func (work *workload) newScan() (kind scanKind, start, end string) {
-	kind = scanKind(work.rand.IntN(int(scanKindCount)))
+// When allowScanner is false, it picks only cursor-based scans supported by the baseline [Bucket] interface.
+func (work *workload) newScan(allowScanner bool) (kind scanKind, start, end string) {
+	if allowScanner {
+		kind = scanKind(work.rand.IntN(int(scanKindCount)))
+	} else {
+		kind = [...]scanKind{scanCursorForward, scanCursorBackward, scanSeek}[work.rand.IntN(3)]
+	}
 	switch kind {
 	case scanRange:
 		start, end = work.pickKey(), work.pickKey()

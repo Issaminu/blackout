@@ -52,7 +52,12 @@ func (runner *runner) openBucketPath(tx Tx, path string) (Bucket, error) {
 			case value != nil:
 				want = errs.IncompatibleValue
 			}
-			bucket, err = bucket.Bucket([]byte(name))
+			nested, ok := bucket.(NestedBucket)
+			if !ok {
+				runner.fail("open bucket %s/%s: parent does not implement NestedBucket", current, name)
+				return nil, errCheckFailed
+			}
+			bucket, err = nested.Bucket([]byte(name))
 			current += "/" + name
 		}
 		if want != nil {
@@ -104,6 +109,11 @@ func (runner *runner) runMutation(tx Tx, mutation txMutation, applied *[]txMutat
 		}
 		err = runner.checkCallError("Delete", err)
 	case mutationDeleteBatch:
+		batchBucket, ok := bucket.(DeleteBatchBucket)
+		if !ok {
+			runner.fail("DeleteBatch: bucket %q does not implement DeleteBatchBucket", mutation.path)
+			return errCheckFailed
+		}
 		keys := make([][]byte, len(mutation.keys))
 		var want error
 		for index, key := range mutation.keys {
@@ -112,7 +122,7 @@ func (runner *runner) runMutation(tx Tx, mutation txMutation, applied *[]txMutat
 				want = runner.keyError(mutation.path, key)
 			}
 		}
-		err = bucket.DeleteBatch(keys)
+		err = batchBucket.DeleteBatch(keys)
 		if want != nil {
 			// DeleteBatch can change some leaves before it fails, so the callback must return its error.
 			if err := runner.expectError("DeleteBatch", err, want); err != nil {
@@ -173,10 +183,15 @@ func (runner *runner) runBucketChange(tx Tx, mutation txMutation, applied *[]txM
 		case !exists && mutation.kind == mutationDeleteBucket:
 			want = errs.BucketNotFound
 		}
+		nested, ok := bucket.(NestedBucket)
+		if !ok {
+			runner.fail("%s %s: parent does not implement NestedBucket", op, mutation.path)
+			return errCheckFailed
+		}
 		if mutation.kind == mutationCreateBucket {
-			_, err = bucket.CreateBucket([]byte(name))
+			_, err = nested.CreateBucket([]byte(name))
 		} else {
-			err = bucket.DeleteBucket([]byte(name))
+			err = nested.DeleteBucket([]byte(name))
 		}
 	}
 	if want != nil {
@@ -259,15 +274,14 @@ func (runner *runner) update() {
 	var callbackErr error
 	err := runner.db.Update(func(tx Tx) error {
 		called = true
-		if !tx.Writable() {
+		if wtx, ok := tx.(WritableTx); ok && !wtx.Writable() {
 			runner.fail("Tx.Writable is false inside Update")
 		}
 		callbackErr = runner.runCallback(tx, mutations, abort, endReturn, &applied)
 		return callbackErr
 	})
-	// In SyncFull, Update returns before the write worker finishes a checkpoint.
-	// Wait for it, or the next step races with the checkpoint and the seed does not replay.
-	runner.target.Quiesce(runner.db)
+	// Wait for any background batch/checkpoint worker so the next step stays deterministic.
+	runner.target.quiesce(runner.db)
 	switch {
 	case !called:
 		runner.fail("Update did not call its callback: %v", err)
@@ -283,9 +297,13 @@ func (runner *runner) update() {
 }
 
 // shortcut runs one change on a top-level bucket through DB.Put, DB.Delete, or DB.DeleteBucket.
-// It reports false when the change has no shortcut.
+// It reports false when the change has no shortcut or the DB does not implement [ShortcutsDB].
 func (runner *runner) shortcut(mutation txMutation) bool {
-	if strings.Contains(mutation.path, "/") {
+	if !runner.target.Capabilities.Shortcuts || strings.Contains(mutation.path, "/") {
+		return false
+	}
+	shortcuts, ok := runner.db.(ShortcutsDB)
+	if !ok {
 		return false
 	}
 	_, exists := runner.model.state[mutation.path]
@@ -301,20 +319,20 @@ func (runner *runner) shortcut(mutation txMutation) bool {
 		if want == nil {
 			want = runner.keyError(mutation.path, mutation.key)
 		}
-		err = runner.db.Put([]byte(mutation.path), []byte(mutation.key), mutation.value)
+		err = shortcuts.Put([]byte(mutation.path), []byte(mutation.key), mutation.value)
 	case mutationDelete:
 		op = "DB.Delete"
 		if want == nil {
 			want = runner.keyError(mutation.path, mutation.key)
 		}
-		err = runner.db.Delete([]byte(mutation.path), []byte(mutation.key))
+		err = shortcuts.Delete([]byte(mutation.path), []byte(mutation.key))
 	case mutationDeleteBucket:
 		op = "DB.DeleteBucket"
-		err = runner.db.DeleteBucket([]byte(mutation.path))
+		err = shortcuts.DeleteBucket([]byte(mutation.path))
 	default:
 		return false
 	}
-	runner.target.Quiesce(runner.db)
+	runner.target.quiesce(runner.db)
 	if want != nil {
 		_ = runner.expectError(op, err, want)
 		return true
@@ -333,8 +351,8 @@ func (runner *runner) shortcut(mutation txMutation) bool {
 // batch runs several callbacks as one SyncFull WAL commit, like concurrent Update calls that share a commit.
 // It calls the batch executor directly, so the grouping does not depend on goroutine scheduling.
 func (runner *runner) batch() {
-	if runner.session.sync != SyncFull {
-		// Group commit exists only in SyncFull.
+	if runner.target.Batch == nil || runner.session.sync != SyncFull {
+		// Group commit exists only in SyncFull when Target.Batch is provided.
 		runner.update()
 		return
 	}
@@ -428,10 +446,14 @@ func (runner *runner) batch() {
 }
 
 func (runner *runner) get() {
+	shortcuts, ok := runner.db.(ShortcutsDB)
+	if !ok {
+		return
+	}
 	// DB.Get reads a top-level bucket.
 	bucket := runner.work.bucketNames[runner.work.rand.IntN(len(runner.work.bucketNames))]
 	key := runner.work.pickKey()
-	value, err := runner.db.Get([]byte(bucket), []byte(key))
+	value, err := shortcuts.Get([]byte(bucket), []byte(key))
 	if _, exists := runner.model.state[bucket]; !exists {
 		_ = runner.expectError("DB.Get", err, runner.target.Errors.BucketNotFound)
 		return
@@ -448,7 +470,7 @@ func (runner *runner) get() {
 // view runs point reads and one scan in a read transaction.
 func (runner *runner) view() {
 	err := runner.db.View(func(tx Tx) error {
-		if tx.Writable() {
+		if wtx, ok := tx.(WritableTx); ok && wtx.Writable() {
 			runner.fail("Tx.Writable is true inside View")
 		}
 		var held []heldRead
@@ -503,7 +525,8 @@ func (runner *runner) scan(bucket Bucket, path string, content map[string][]byte
 		originals = append(originals, [2][]byte{key, value})
 		return nil
 	}
-	kind, start, end := runner.work.newScan()
+	scanner, hasScanner := bucket.(ScannerBucket)
+	kind, start, end := runner.work.newScan(runner.target.Capabilities.Scans && hasScanner)
 	runner.stats.Scans[kind]++
 	want := keys
 	op := scanNames[kind]
@@ -528,12 +551,12 @@ func (runner *runner) scan(bucket Bucket, path string, content map[string][]byte
 		want = slices.Clone(keys)
 		slices.Reverse(want)
 	case scanReverse:
-		err = bucket.ScanReverse(collect)
+		err = scanner.ScanReverse(collect)
 		want = slices.Clone(keys)
 		slices.Reverse(want)
 	case scanRange:
 		op = fmt.Sprintf("ScanRange(%s, %s)", shortKey(start), shortKey(end))
-		err = bucket.ScanRange([]byte(start), []byte(end), collect)
+		err = scanner.ScanRange([]byte(start), []byte(end), collect)
 		want = nil
 		for _, key := range keys {
 			if key >= start && (end == "" || key < end) {
@@ -542,7 +565,7 @@ func (runner *runner) scan(bucket Bucket, path string, content map[string][]byte
 		}
 	case scanPrefix:
 		op = fmt.Sprintf("ScanPrefix(%s)", shortKey(start))
-		err = bucket.ScanPrefix([]byte(start), collect)
+		err = scanner.ScanPrefix([]byte(start), collect)
 		want = nil
 		for _, key := range keys {
 			if strings.HasPrefix(key, start) {
@@ -603,6 +626,9 @@ func (runner *runner) checkHeld(held []heldRead) error {
 }
 
 func (runner *runner) checkpoint() {
+	if runner.target.Checkpoint == nil {
+		return
+	}
 	err := runner.target.Checkpoint(runner.db)
 	runner.event("checkpoint: %v", err)
 	_ = runner.checkCallError("checkpoint", err)
@@ -630,8 +656,10 @@ func (runner *runner) reopen() {
 // checkClosed checks the promises of a closed handle.
 func (runner *runner) checkClosed(db DB) {
 	notOpen := runner.target.Errors.DatabaseNotOpen
-	if _, err := db.Get([]byte(runner.work.bucketNames[0]), []byte("key")); !errors.Is(err, notOpen) {
-		runner.fail("Get after Close returned %v, want ErrDatabaseNotOpen", err)
+	if shortcuts, ok := db.(ShortcutsDB); ok {
+		if _, err := shortcuts.Get([]byte(runner.work.bucketNames[0]), []byte("key")); !errors.Is(err, notOpen) {
+			runner.fail("Get after Close returned %v, want ErrDatabaseNotOpen", err)
+		}
 	}
 	if err := db.Update(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
 		runner.fail("Update after Close returned %v, want ErrDatabaseNotOpen", err)
@@ -642,7 +670,7 @@ func (runner *runner) checkClosed(db DB) {
 	if err := db.Close(); !errors.Is(err, notOpen) {
 		runner.fail("a second Close returned %v, want ErrDatabaseNotOpen", err)
 	}
-	if db.Path() != runner.openPath {
-		runner.fail("Path after Close returned %q, want %q", db.Path(), runner.openPath)
+	if pathDB, ok := db.(PathDB); ok && pathDB.Path() != runner.openPath {
+		runner.fail("Path after Close returned %q, want %q", pathDB.Path(), runner.openPath)
 	}
 }

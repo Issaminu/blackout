@@ -66,6 +66,12 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 		CheckpointThresholdBytes: [...]uint64{1, 64 << 10, 0}[rand.IntN(3)],
 		DataPageChecksums:        rand.Bool(),
 	}
+	if !target.Capabilities.SyncModes {
+		run.options.Synchronous = SyncFull
+	}
+	if !target.Capabilities.DataPageChecksums {
+		run.options.DataPageChecksums = false
+	}
 	run.pageSize = [...]int{4096, 16384}[rand.IntN(2)]
 	staleMappings := rand.Chance(disk.OneIn(4))
 	run.fsys = disk.New(streamSeed(seed, streamDisk), disk.Config{StaleMappings: staleMappings})
@@ -218,12 +224,16 @@ func (run *stressRun) client(client, operations int) {
 		case 3:
 			run.get(client, rand.IntN(run.clients), rand.IntN(stressKeys), lastSeen)
 		case 4:
-			if _, err := run.db.Stats(); err != nil {
-				run.fail("client %d: DB.Stats: %v", client, err)
+			if statsDB, ok := run.db.(StatsDB); ok {
+				if _, err := statsDB.Stats(); err != nil {
+					run.fail("client %d: DB.Stats: %v", client, err)
+				}
 			}
 		case 5:
-			if err := run.target.Checkpoint(run.db); err != nil {
-				run.fail("client %d: checkpoint: %v", client, err)
+			if run.target.Checkpoint != nil {
+				if err := run.target.Checkpoint(run.db); err != nil {
+					run.fail("client %d: checkpoint: %v", client, err)
+				}
 			}
 		case 6:
 			run.backup(client, operation)
@@ -324,10 +334,27 @@ func (run *stressRun) readBucket(client, other int, lastSeen []int64) {
 	run.checkBounds(client, other, seen, low, high, lastSeen)
 }
 
-// get reads one key of other with DB.Get.
+// get reads one key of other with DB.Get (or a View fallback when DB does not implement [ShortcutsDB]).
 func (run *stressRun) get(client, other, key int, lastSeen []int64) {
 	low := run.completed[other].Load()
-	value, err := run.db.Get(stressBucket(other), stressKey(key))
+	var value []byte
+	var err error
+	if shortcuts, ok := run.db.(ShortcutsDB); ok {
+		value, err = shortcuts.Get(stressBucket(other), stressKey(key))
+	} else {
+		err = run.db.View(func(tx Tx) error {
+			bucket, err := tx.Bucket(stressBucket(other))
+			if err != nil {
+				return err
+			}
+			v, err := bucket.Get(stressKey(key))
+			if err != nil {
+				return err
+			}
+			value = bytes.Clone(v)
+			return nil
+		})
+	}
 	high := run.started[other].Load()
 	if err != nil {
 		run.fail("client %d: DB.Get of client %d key %d: %v", client, other, key, err)
@@ -359,7 +386,11 @@ func (run *stressRun) checkBounds(client, other int, commit, low, high int64, la
 // backup makes a backup and checks it: one consistent state inside the bounds of the history.
 // Only client 0 makes backups, so they do not pile up.
 func (run *stressRun) backup(client, operation int) {
-	if client != 0 {
+	if client != 0 || !run.target.Capabilities.Backup {
+		return
+	}
+	backupDB, ok := run.db.(BackupDB)
+	if !ok {
 		return
 	}
 	path := fmt.Sprintf("/sim/stress-backup-%d", operation)
@@ -367,7 +398,7 @@ func (run *stressRun) backup(client, operation int) {
 	for other := range lows {
 		lows[other] = run.completed[other].Load()
 	}
-	err := run.db.Backup(path)
+	err := backupDB.Backup(path)
 	highs := make([]int64, run.clients)
 	for other := range highs {
 		highs[other] = run.started[other].Load()
@@ -447,8 +478,12 @@ func (run *stressRun) closeDuringWork() {
 		run.fail("Close during work: %v", err)
 		return
 	}
-	if _, err := run.db.Get(stressBucket(0), stressKey(0)); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
-		run.fail("DB.Get after Close returned %v, want ErrDatabaseNotOpen", err)
+	if shortcuts, ok := run.db.(ShortcutsDB); ok {
+		if _, err := shortcuts.Get(stressBucket(0), stressKey(0)); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
+			run.fail("DB.Get after Close returned %v, want ErrDatabaseNotOpen", err)
+		}
+	} else if err := run.db.View(func(Tx) error { return nil }); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
+		run.fail("DB.View after Close returned %v, want ErrDatabaseNotOpen", err)
 	}
 }
 

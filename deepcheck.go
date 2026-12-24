@@ -42,14 +42,18 @@ func (runner *runner) checkAfterStep() {
 }
 
 // checkFiles checks the names and permission bits of the database files.
-// The WAL lives next to the main file, also when Open got a symbolic link, and it has the mode of the main file.
+// When WAL capability is enabled, the WAL lives next to the main file, also when Open got a symbolic link, and it has the mode of the main file.
 func (runner *runner) checkFiles() {
-	for _, name := range []string{runner.realPath, runner.realPath + "-wal"} {
+	names := []string{runner.realPath}
+	if runner.target.Capabilities.WAL {
+		names = append(names, runner.realPath+"-wal")
+	}
+	for _, name := range names {
 		if perm, ok := runner.fsys.Perm(name); ok && perm != runner.config.FileMode {
 			runner.fail("%s has mode %o, want %o", name, perm, runner.config.FileMode)
 		}
 	}
-	if runner.config.PathMode == pathSymlink {
+	if runner.target.Capabilities.WAL && runner.config.PathMode == pathSymlink {
 		if _, exists := runner.fsys.FileSize(simDir + "/link-wal"); exists {
 			runner.fail("a WAL exists next to the symbolic link, not next to the main file")
 		}
@@ -59,15 +63,20 @@ func (runner *runner) checkFiles() {
 // checkMappings fails the run after a truncate that cut a live mapping of fsys.
 func (runner *runner) checkMappings(fsys *disk.FS) {
 	if count := fsys.Stats().MappingViolations; count > 0 {
-		runner.fail("KVLite truncated the main file %d times under a live mapping; a read of the cut part stops a real process with SIGBUS", count)
+		runner.fail("engine truncated the main file %d times under a live mapping; a read of the cut part stops a real process with SIGBUS", count)
 	}
 }
 
 // checkStats compares DB.Stats with the simulated files, and with the earlier stats of the same handle.
 func (runner *runner) checkStats() {
+	statsDB, ok := runner.db.(StatsDB)
+	if !ok {
+		runner.checkFiles()
+		return
+	}
 	runner.fsys.SetFaults(false)
 	defer runner.fsys.SetFaults(runner.faults)
-	stats, err := runner.db.Stats()
+	stats, err := statsDB.Stats()
 	if err != nil {
 		runner.fail("DB.Stats: %v", err)
 		return
@@ -79,13 +88,13 @@ func (runner *runner) checkStats() {
 		runner.fail("DB.Stats: PageSize is %d, want %d", stats.PageSize, runner.work.pageSize)
 	case stats.FileSize != mainSize:
 		runner.fail("DB.Stats: FileSize is %d, but the main file has %d bytes", stats.FileSize, mainSize)
-	case stats.WALSize != walSize:
+	case runner.target.Capabilities.WAL && stats.WALSize != walSize:
 		runner.fail("DB.Stats: WALSize is %d, but the WAL file has %d bytes", stats.WALSize, walSize)
-	case stats.CheckpointCount != runner.target.CheckpointCount(runner.db):
-		runner.fail("DB.Stats: CheckpointCount is %d, but the WAL counts %d", stats.CheckpointCount, runner.target.CheckpointCount(runner.db))
-	case stats.CheckpointThresholdBytes != runner.checkpointThreshold():
+	case runner.target.CheckpointCount != nil && stats.CheckpointCount != runner.target.checkpointCount(runner.db):
+		runner.fail("DB.Stats: CheckpointCount is %d, but the WAL counts %d", stats.CheckpointCount, runner.target.checkpointCount(runner.db))
+	case runner.target.Capabilities.WAL && stats.CheckpointThresholdBytes != runner.checkpointThreshold():
 		runner.fail("DB.Stats: CheckpointThresholdBytes is %d, want %d for %s", stats.CheckpointThresholdBytes, runner.checkpointThreshold(), runner.session)
-	case stats.WALPageCount == 0 && stats.WALSize == 0 && stats.FileSize != stats.DataSize:
+	case runner.target.Capabilities.WAL && stats.WALPageCount == 0 && stats.WALSize == 0 && stats.FileSize != stats.DataSize:
 		runner.fail("DB.Stats: with an empty WAL, FileSize %d differs from DataSize %d", stats.FileSize, stats.DataSize)
 	}
 	runner.checkFiles()
@@ -124,7 +133,7 @@ func (runner *runner) checkImage() {
 	}
 	state, err := runner.readState(db)
 	if err == nil {
-		err = runner.target.CheckPages(db)
+		err = runner.target.checkPages(db)
 	}
 	closeErr := db.Close()
 	runner.checkMappings(image)
@@ -244,11 +253,15 @@ func applyMutation(tx Tx, mutation txMutation) error {
 		if err != nil {
 			return err
 		}
+		nested, ok := bucket.(NestedBucket)
+		if !ok {
+			return fmt.Errorf("bucket %q does not implement NestedBucket", parent)
+		}
 		if mutation.kind == mutationCreateBucket {
-			_, err := bucket.CreateBucket([]byte(name))
+			_, err := nested.CreateBucket([]byte(name))
 			return err
 		}
-		return bucket.DeleteBucket([]byte(name))
+		return nested.DeleteBucket([]byte(name))
 	}
 	bucket, err := openBucket(tx, mutation.path)
 	if err != nil {
@@ -260,11 +273,15 @@ func applyMutation(tx Tx, mutation txMutation) error {
 	case mutationDelete:
 		return bucket.Delete([]byte(mutation.key))
 	case mutationDeleteBatch:
+		batchBucket, ok := bucket.(DeleteBatchBucket)
+		if !ok {
+			return fmt.Errorf("bucket %q does not implement DeleteBatchBucket", mutation.path)
+		}
 		keys := make([][]byte, len(mutation.keys))
 		for index, key := range mutation.keys {
 			keys[index] = []byte(key)
 		}
-		return bucket.DeleteBatch(keys)
+		return batchBucket.DeleteBatch(keys)
 	}
 	return nil
 }
@@ -277,7 +294,11 @@ func openBucket(tx Tx, path string) (Bucket, error) {
 		if err != nil {
 			break
 		}
-		bucket, err = bucket.Bucket([]byte(name))
+		nested, ok := bucket.(NestedBucket)
+		if !ok {
+			return nil, fmt.Errorf("open bucket %q: parent does not implement NestedBucket", path)
+		}
+		bucket, err = nested.Bucket([]byte(name))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open bucket %q: %w", path, err)

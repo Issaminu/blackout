@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Issaminu/blackout/disk"
@@ -66,36 +67,70 @@ func (runner *runner) checkValue(op, bucket, key string, value []byte, err error
 	return nil
 }
 
-// readState reads the whole database: every top-level bucket that the catalog lists, every nested bucket, and the checksum mode.
-// The catalog read finds buckets that the model does not know.
+// readState reads the whole database: every top-level bucket, every nested bucket, and the checksum mode.
+// When Target.BucketNames is set, the catalog read also finds unexpected buckets that the model does not know.
 func (runner *runner) readState(db DB) (dbState, error) {
-	names, err := runner.target.BucketNames(db)
-	if err != nil {
-		return nil, fmt.Errorf("read the bucket catalog: %w", err)
+	var names []string
+	var err error
+	if runner.target.BucketNames != nil {
+		names, err = runner.target.BucketNames(db)
+		if err != nil {
+			return nil, fmt.Errorf("read the bucket catalog: %w", err)
+		}
+	} else {
+		names = runner.knownTopLevelBuckets()
 	}
-	state, err := readBuckets(db, names)
+	state, err := readBuckets(db, names, runner.target.BucketNames != nil, runner.target.Errors.BucketNotFound)
 	if err != nil {
 		return nil, err
 	}
-	state[metaPath] = map[string][]byte{checksumsKey: checksumsValue(runner.target.DataPageChecksums(db))}
+	if runner.target.DataPageChecksums != nil {
+		state[metaPath] = map[string][]byte{checksumsKey: checksumsValue(runner.target.DataPageChecksums(db))}
+	} else {
+		state[metaPath] = runner.model.state[metaPath]
+	}
 	return state, nil
 }
 
+// knownTopLevelBuckets returns all top-level bucket names that exist in the current or any reachable model state.
+func (runner *runner) knownTopLevelBuckets() []string {
+	seen := make(map[string]struct{})
+	for _, name := range runner.work.bucketNames {
+		seen[name] = struct{}{}
+	}
+	for path := range runner.model.state {
+		if path != metaPath && !strings.Contains(path, "/") {
+			seen[path] = struct{}{}
+		}
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // readBuckets reads the named top-level buckets, and every nested bucket below them, in one read transaction.
-// It checks that keys are in strictly increasing order, and that [Bucket.Stats] counts what the read found.
-func readBuckets(db DB, names []string) (dbState, error) {
+// It checks that keys are in strictly increasing order, and that [StatsBucket.Stats] counts what the read found.
+func readBuckets(db DB, names []string, fromCatalog bool, errBucketNotFound error) (dbState, error) {
 	state := dbState{}
 	err := db.View(func(tx Tx) error {
 		for _, name := range names {
 			bucket, err := tx.Bucket([]byte(name))
 			if err != nil {
+				if !fromCatalog && errors.Is(err, errBucketNotFound) {
+					continue
+				}
 				return fmt.Errorf("open bucket %q from the catalog: %w", name, err)
 			}
 			if err := readBucket(bucket, name, state); err != nil {
 				return err
 			}
-			if err := checkBucketStats(bucket, name, state); err != nil {
-				return err
+			if statsBucket, ok := bucket.(StatsBucket); ok {
+				if err := checkBucketStats(statsBucket, name, state); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -104,7 +139,7 @@ func readBuckets(db DB, names []string) (dbState, error) {
 }
 
 // checkBucketStats compares the entry and bucket counts of Bucket.Stats with the read of the same transaction.
-func checkBucketStats(bucket Bucket, path string, state dbState) error {
+func checkBucketStats(bucket StatsBucket, path string, state dbState) error {
 	stats, err := bucket.Stats()
 	if err != nil {
 		return fmt.Errorf("stats of bucket %q: %w", path, err)
@@ -148,7 +183,11 @@ func readBucket(bucket Bucket, path string, state dbState) error {
 			continue
 		}
 		content[string(key)] = nil
-		child, err := bucket.Bucket(key)
+		nested, ok := bucket.(NestedBucket)
+		if !ok {
+			return fmt.Errorf("bucket %q contains nested bucket %x, but Bucket does not implement NestedBucket", path, key)
+		}
+		child, err := nested.Bucket(key)
 		if err != nil {
 			return fmt.Errorf("open nested bucket %x in %q: %w", key, path, err)
 		}
@@ -165,9 +204,12 @@ func readBucket(bucket Bucket, path string, state dbState) error {
 // checkPages walks the tree and compares it with the allocation bitmap.
 // The walk runs with faults disabled, so the check cannot fail because of an injected error.
 func (runner *runner) checkPages(when string) {
+	if runner.target.CheckPages == nil {
+		return
+	}
 	runner.fsys.SetFaults(false)
 	defer runner.fsys.SetFaults(runner.faults)
-	if err := runner.target.CheckPages(runner.db); err != nil {
+	if err := runner.target.checkPages(runner.db); err != nil {
 		runner.fail("page ownership %s: %v", when, err)
 	}
 }

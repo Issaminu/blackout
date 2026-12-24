@@ -26,6 +26,7 @@ const (
 )
 
 // Options configures [Target.Open].
+// A baseline engine may ignore fields for capabilities it does not declare in [Target.Capabilities].
 type Options struct {
 	ReadOnly                 bool
 	DataPageChecksums        bool
@@ -35,7 +36,8 @@ type Options struct {
 	CheckpointThresholdBytes uint64
 }
 
-// DBStats holds the storage state and cumulative write counters checked by Blackout.
+// DBStats holds the storage state and cumulative write counters checked by Blackout
+// when the database implements [StatsDB].
 type DBStats struct {
 	PageSize                 int
 	DataSize                 int64
@@ -52,57 +54,158 @@ type DBStats struct {
 	TailPagesReclaimed       uint64
 }
 
-// BucketStats holds the entry and bucket counts checked by Blackout.
+// BucketStats holds the entry and bucket counts checked by Blackout
+// when a bucket implements [StatsBucket].
 type BucketStats struct {
 	KeyN    int
 	BucketN int
 }
 
-// DB is the database handle interface exercised by Blackout.
+// DB is the fundamental baseline database interface exercised by Blackout.
+// Engines may also implement optional capability interfaces:
+// [PathDB], [ShortcutsDB], [BackupDB], and [StatsDB].
 type DB interface {
-	Path() string
 	Close() error
 	View(fn func(Tx) error) error
 	Update(fn func(Tx) error) error
+}
+
+// PathDB is an optional capability on [DB] that reports the path passed to Open.
+type PathDB interface {
+	Path() string
+}
+
+// ShortcutsDB is an optional capability on [DB] providing single-operation shortcuts
+// outside explicit View/Update transactions (enabled by [Capabilities.Shortcuts]).
+type ShortcutsDB interface {
 	Get(bucket, key []byte) ([]byte, error)
 	Put(bucket, key, value []byte) error
 	Delete(bucket, key []byte) error
 	DeleteBucket(bucket []byte) error
+}
+
+// BackupDB is an optional capability on [DB] supporting online atomic backups
+// (enabled by [Capabilities.Backup]).
+type BackupDB interface {
 	Backup(path string) error
+}
+
+// StatsDB is an optional capability on [DB] exposing storage and counter statistics.
+type StatsDB interface {
 	Stats() (DBStats, error)
 }
 
-// Tx is the transaction interface exercised by Blackout.
+// Tx is the fundamental baseline transaction interface exercised by Blackout.
+// Engines may also implement [WritableTx].
 type Tx interface {
-	Writable() bool
 	Bucket(name []byte) (Bucket, error)
 	CreateBucket(name []byte) (Bucket, error)
 	DeleteBucket(name []byte) error
 }
 
-// Bucket is the bucket interface exercised by Blackout.
+// WritableTx is an optional capability on [Tx] reporting whether the transaction is writable.
+type WritableTx interface {
+	Writable() bool
+}
+
+// Bucket is the fundamental baseline bucket interface exercised by Blackout.
+// Engines may also implement optional capability interfaces:
+// [NestedBucket], [DeleteBatchBucket], [ScannerBucket], and [StatsBucket].
 type Bucket interface {
-	Bucket(name []byte) (Bucket, error)
-	CreateBucket(name []byte) (Bucket, error)
-	DeleteBucket(name []byte) error
 	Get(key []byte) ([]byte, error)
 	Put(key, value []byte) error
 	Delete(key []byte) error
-	DeleteBatch(keys [][]byte) error
 	Cursor() (Cursor, error)
+}
+
+// NestedBucket is an optional capability on [Bucket] supporting buckets inside buckets
+// (enabled by [Capabilities.NestedBuckets]).
+type NestedBucket interface {
+	Bucket(name []byte) (Bucket, error)
+	CreateBucket(name []byte) (Bucket, error)
+	DeleteBucket(name []byte) error
+}
+
+// DeleteBatchBucket is an optional capability on [Bucket] supporting batch deletion
+// (enabled by [Capabilities.DeleteBatch]).
+type DeleteBatchBucket interface {
+	DeleteBatch(keys [][]byte) error
+}
+
+// ScannerBucket is an optional capability on [Bucket] supporting callback range, prefix,
+// and reverse scans (enabled by [Capabilities.Scans]).
+type ScannerBucket interface {
 	ScanRange(start, end []byte, fn func(key, value []byte) error) error
 	ScanPrefix(prefix []byte, fn func(key, value []byte) error) error
 	ScanReverse(fn func(key, value []byte) error) error
+}
+
+// StatsBucket is an optional capability on [Bucket] exposing entry and sub-bucket counts.
+type StatsBucket interface {
 	Stats() (BucketStats, error)
 }
 
-// Cursor is the cursor interface exercised by Blackout.
+// Cursor is the fundamental ordered key-value cursor interface exercised by Blackout.
 type Cursor interface {
 	First() (key, value []byte, err error)
 	Last() (key, value []byte, err error)
 	Seek(key []byte) (foundKey, value []byte, err error)
 	Next() (key, value []byte, err error)
 	Prev() (key, value []byte, err error)
+}
+
+// Capabilities declares which optional features beyond the fundamental baseline
+// (SyncFull, single-level buckets, View/Update/Close, Get/Put/Delete/Cursor)
+// the target database supports.
+//
+// The zero value enables only the fundamental baseline.
+// Use [AllCapabilities] for engines that support every optional capability.
+type Capabilities struct {
+	// NestedBuckets enables nested buckets (requires [Bucket] to implement [NestedBucket]).
+	NestedBuckets bool
+	// DeleteBatch enables batch key deletion (requires [Bucket] to implement [DeleteBatchBucket]).
+	DeleteBatch bool
+	// Scans enables ScanRange, ScanPrefix, and ScanReverse (requires [Bucket] to implement [ScannerBucket]).
+	Scans bool
+	// Shortcuts enables DB.Get/Put/Delete/DeleteBucket shortcuts (requires [DB] to implement [ShortcutsDB]).
+	Shortcuts bool
+	// Backup enables online backup and crash-survival checks (requires [DB] to implement [BackupDB]).
+	Backup bool
+	// ReadOnly enables read-only handles and read-only crash recovery checks.
+	ReadOnly bool
+	// SyncModes enables SyncNormal and SyncNone durability modes in addition to SyncFull.
+	SyncModes bool
+	// OptionChanges enables changing options between opens and validating rejected invalid options.
+	OptionChanges bool
+	// WAL enables WAL file/permission checks, WAL stats invariants, and WAL-failure recovery checks.
+	WAL bool
+	// DataPageChecksums enables data-page checksum testing, read-corruption injection, and misdirected writes.
+	DataPageChecksums bool
+	// CorruptAtRest enables bit-rot injection into the stored main file between stops and opens.
+	CorruptAtRest bool
+	// CursorInvalidation enables testing that mutating a bucket invalidates active cursors.
+	CursorInvalidation bool
+	// Contracts enables API misuse contract checks (writes in View, closed Tx, key limits, panics/Goexit).
+	Contracts bool
+}
+
+// AllCapabilities returns a [Capabilities] value with every optional feature enabled.
+func AllCapabilities() Capabilities {
+	return Capabilities{
+		NestedBuckets:      true,
+		DeleteBatch:        true,
+		Scans:              true,
+		Shortcuts:          true,
+		Backup:             true,
+		ReadOnly:           true,
+		SyncModes:          true,
+		OptionChanges:      true,
+		WAL:                true,
+		DataPageChecksums:  true,
+		CorruptAtRest:      true,
+		CursorInvalidation: true,
+		Contracts:          true,
+	}
 }
 
 // Default sentinel errors used when a field of [Target.Errors] is nil.
@@ -180,29 +283,37 @@ func (e Errors) withDefaults() Errors {
 }
 
 // Target connects Blackout to the database engine under test.
+// Only [Target.Open] is required; all other hooks and [Target.Capabilities] are optional.
 type Target struct {
 	// Open opens the database at path through fsys. A new file uses mode and pageSize.
+	// Required.
 	Open func(path string, mode os.FileMode, options *Options, fsys *disk.FS, pageSize int) (DB, error)
+
+	// Capabilities declares which optional features beyond the baseline are exercised.
+	Capabilities Capabilities
+
+	// Optional white-box and engine-specific hooks (nil disables the corresponding feature/check):
+
 	// OpenMemory opens an in-memory database for the differential check.
-	// When nil, the differential check is skipped.
 	OpenMemory func() DB
-	// Checkpoint copies the committed WAL pages into the main file now.
+	// Checkpoint copies committed WAL pages into the main file now.
 	Checkpoint func(db DB) error
-	// CheckPages walks every tree page and requires that each reachable page is allocated once and that each allocated page is reachable.
-	// It reads without the node cache, so it does not change what later operations read.
+	// CheckPages walks internal storage pages and checks allocation/ownership invariants.
 	CheckPages func(db DB) error
-	// BucketNames returns the names of all top-level buckets in key order, read without the node cache.
+	// BucketNames returns the names of all top-level buckets in key order.
+	// When nil, Blackout reads all top-level buckets tracked by its model.
 	BucketNames func(db DB) ([]string, error)
-	// CheckpointCount returns the number of checkpoints that this handle completed.
+	// CheckpointCount returns the number of checkpoints completed by this handle.
 	CheckpointCount func(db DB) uint64
-	// Abandon drops a handle without Close, as a crashed process does, and stops its write worker.
+	// Abandon drops a handle without Close, as a crashed process does, and stops background workers.
 	Abandon func(db DB)
-	// Quiesce waits until the write worker finishes its current batch, including the checkpoint after it.
+	// Quiesce waits until any background write worker finishes its current batch/checkpoint.
 	Quiesce func(db DB)
-	// Batch runs the callbacks as one SyncFull WAL commit through the batch executor, in order, and returns one result for each callback.
+	// Batch runs callbacks as one atomic group-commit batch, in order.
 	Batch func(db DB, callbacks []func(Tx) error) []BatchResult
-	// DataPageChecksums reports whether db checks data-page checksums now.
+	// DataPageChecksums reports whether db currently verifies data-page checksums.
 	DataPageChecksums func(db DB) bool
+
 	// MaxKeySize is the largest key length in bytes that the target accepts.
 	// Zero defaults to [DefaultMaxKeySize].
 	MaxKeySize int
@@ -218,4 +329,30 @@ func (t Target) normalized() Target {
 	}
 	t.Errors = t.Errors.withDefaults()
 	return t
+}
+
+func (t Target) abandon(db DB) {
+	if t.Abandon != nil && db != nil {
+		t.Abandon(db)
+	}
+}
+
+func (t Target) quiesce(db DB) {
+	if t.Quiesce != nil && db != nil {
+		t.Quiesce(db)
+	}
+}
+
+func (t Target) checkpointCount(db DB) uint64 {
+	if t.CheckpointCount == nil || db == nil {
+		return 0
+	}
+	return t.CheckpointCount(db)
+}
+
+func (t Target) checkPages(db DB) error {
+	if t.CheckPages == nil || db == nil {
+		return nil
+	}
+	return t.CheckPages(db)
 }

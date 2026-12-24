@@ -131,7 +131,6 @@ type fakeSyncNoneTx struct {
 	buckets map[string]map[string][]byte
 }
 
-func (tx *fakeSyncNoneTx) Writable() bool                 { return true }
 func (tx *fakeSyncNoneTx) DeleteBucket(name []byte) error { delete(tx.buckets, string(name)); return nil }
 
 func (tx *fakeSyncNoneTx) CreateBucket(name []byte) (Bucket, error) {
@@ -155,16 +154,8 @@ type fakeSyncNoneBucket struct {
 	entries map[string][]byte
 }
 
-func (b *fakeSyncNoneBucket) Bucket([]byte) (Bucket, error)                 { return nil, ErrBucketNotFound }
-func (b *fakeSyncNoneBucket) CreateBucket([]byte) (Bucket, error)           { return nil, ErrInvalid }
-func (b *fakeSyncNoneBucket) DeleteBucket([]byte) error                     { return ErrInvalid }
-func (b *fakeSyncNoneBucket) Delete(key []byte) error                       { delete(b.entries, string(key)); return nil }
-func (b *fakeSyncNoneBucket) DeleteBatch([][]byte) error                    { return ErrInvalid }
-func (b *fakeSyncNoneBucket) Cursor() (Cursor, error)                       { return nil, ErrInvalid }
-func (b *fakeSyncNoneBucket) ScanRange(_, _ []byte, _ func([]byte, []byte) error) error { return ErrInvalid }
-func (b *fakeSyncNoneBucket) ScanPrefix(_ []byte, _ func([]byte, []byte) error) error   { return ErrInvalid }
-func (b *fakeSyncNoneBucket) ScanReverse(_ func([]byte, []byte) error) error            { return ErrInvalid }
-func (b *fakeSyncNoneBucket) Stats() (BucketStats, error)                   { return BucketStats{KeyN: len(b.entries), BucketN: 1}, nil }
+func (b *fakeSyncNoneBucket) Delete(key []byte) error { delete(b.entries, string(key)); return nil }
+func (b *fakeSyncNoneBucket) Cursor() (Cursor, error) { return nil, ErrInvalid }
 
 func (b *fakeSyncNoneBucket) Put(key, value []byte) error {
 	b.entries[string(key)] = slices.Clone(value)

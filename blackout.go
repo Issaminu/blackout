@@ -82,7 +82,9 @@ func Run(target Target, seed uint64, settings Settings) Result {
 	if settings.StepTimeout <= 0 {
 		settings.StepTimeout = DefaultStepTimeout
 	}
+	target = target.normalized()
 	config := newConfig(seed)
+	applyCapabilities(&config, target)
 	if settings.Change != nil {
 		settings.Change(&config)
 	}

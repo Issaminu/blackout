@@ -29,7 +29,20 @@ var errStopScan = errors.New("blackout scan callback stops the scan")
 // contracts checks one API promise.
 // The checks change no committed data, so the model does not change.
 func (runner *runner) contracts() {
-	check := contract(runner.work.rand.IntN(int(contractCount)))
+	caps := runner.target.Capabilities
+	var check contract
+	if caps.CursorInvalidation && caps.Scans {
+		check = contract(runner.work.rand.IntN(int(contractCount)))
+	} else {
+		enabled := []contract{contractWriteInView, contractClosedTx, contractKeyLimits, contractPanicInUpdate, contractGoexitInUpdate}
+		if caps.CursorInvalidation {
+			enabled = append(enabled, contractCursorInvalidated)
+		}
+		if caps.Scans {
+			enabled = append(enabled, contractNilScanCallback, contractScanCallbackError)
+		}
+		check = enabled[runner.work.rand.IntN(len(enabled))]
+	}
 	runner.stats.Contracts[check]++
 	runner.event("contract: %s", contractNames[check])
 	switch check {
@@ -90,11 +103,15 @@ func (runner *runner) checkWriteInView() {
 		if err := bucket.Delete([]byte("key")); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("Delete in View returned %v, want ErrTxNotWritable", err)
 		}
-		if err := bucket.DeleteBatch([][]byte{[]byte("key")}); !errors.Is(err, errs.TxNotWritable) {
-			runner.fail("DeleteBatch in View returned %v, want ErrTxNotWritable", err)
+		if batchBucket, ok := bucket.(DeleteBatchBucket); ok {
+			if err := batchBucket.DeleteBatch([][]byte{[]byte("key")}); !errors.Is(err, errs.TxNotWritable) {
+				runner.fail("DeleteBatch in View returned %v, want ErrTxNotWritable", err)
+			}
 		}
-		if _, err := bucket.CreateBucket([]byte("never")); !errors.Is(err, errs.TxNotWritable) {
-			runner.fail("Bucket.CreateBucket in View returned %v, want ErrTxNotWritable", err)
+		if nested, ok := bucket.(NestedBucket); ok {
+			if _, err := nested.CreateBucket([]byte("never")); !errors.Is(err, errs.TxNotWritable) {
+				runner.fail("Bucket.CreateBucket in View returned %v, want ErrTxNotWritable", err)
+			}
 		}
 		if err := tx.DeleteBucket([]byte(strings.SplitN(path, "/", 2)[0])); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("DeleteBucket in View returned %v, want ErrTxNotWritable", err)
@@ -119,12 +136,12 @@ func (runner *runner) checkClosedTx() {
 		// Abort, so the transaction changes nothing.
 		return errAbort
 	})
-	runner.target.Quiesce(runner.db)
+	runner.target.quiesce(runner.db)
 	if !errors.Is(err, errAbort) {
 		_ = runner.checkCallError("Update for a closed Tx", err)
 		return
 	}
-	if saved.Writable() {
+	if wtx, ok := saved.(WritableTx); ok && wtx.Writable() {
 		runner.fail("Tx.Writable is true after the callback returned")
 	}
 	if _, err := saved.Bucket([]byte(runner.work.bucketNames[0])); !errors.Is(err, errs.TxClosed) {
@@ -167,7 +184,7 @@ func (runner *runner) checkCursorInvalidated() {
 		// Abort, so the Put changes nothing.
 		return errAbort
 	})
-	runner.target.Quiesce(runner.db)
+	runner.target.quiesce(runner.db)
 	if !errors.Is(err, errAbort) {
 		_ = runner.checkCallError("Update for cursor invalidation", err)
 	}
@@ -184,13 +201,17 @@ func (runner *runner) checkNilScanCallback() {
 		if bucket == nil {
 			return err
 		}
-		if err := bucket.ScanRange(nil, nil, nil); !errors.Is(err, errs.ScanCallbackRequired) {
+		scanner, ok := bucket.(ScannerBucket)
+		if !ok {
+			return nil
+		}
+		if err := scanner.ScanRange(nil, nil, nil); !errors.Is(err, errs.ScanCallbackRequired) {
 			runner.fail("ScanRange with a nil callback returned %v, want ErrScanCallbackRequired", err)
 		}
-		if err := bucket.ScanPrefix(nil, nil); !errors.Is(err, errs.ScanCallbackRequired) {
+		if err := scanner.ScanPrefix(nil, nil); !errors.Is(err, errs.ScanCallbackRequired) {
 			runner.fail("ScanPrefix with a nil callback returned %v, want ErrScanCallbackRequired", err)
 		}
-		if err := bucket.ScanReverse(nil); !errors.Is(err, errs.ScanCallbackRequired) {
+		if err := scanner.ScanReverse(nil); !errors.Is(err, errs.ScanCallbackRequired) {
 			runner.fail("ScanReverse with a nil callback returned %v, want ErrScanCallbackRequired", err)
 		}
 		return nil
@@ -207,15 +228,19 @@ func (runner *runner) checkScanCallbackError() {
 		if bucket == nil {
 			return err
 		}
+		scanner, ok := bucket.(ScannerBucket)
+		if !ok {
+			return nil
+		}
 		calls := 0
 		stop := func(key, value []byte) error {
 			calls++
 			return errStopScan
 		}
 		for _, scan := range []func() error{
-			func() error { return bucket.ScanRange(nil, nil, stop) },
-			func() error { return bucket.ScanPrefix(nil, stop) },
-			func() error { return bucket.ScanReverse(stop) },
+			func() error { return scanner.ScanRange(nil, nil, stop) },
+			func() error { return scanner.ScanPrefix(nil, stop) },
+			func() error { return scanner.ScanReverse(stop) },
 		} {
 			calls = 0
 			err := scan()
@@ -238,8 +263,10 @@ func (runner *runner) checkScanCallbackError() {
 
 func (runner *runner) checkKeyLimits() {
 	errs := runner.target.Errors
-	if _, err := runner.db.Get(nil, []byte("key")); !errors.Is(err, errs.BucketNameRequired) {
-		runner.fail("DB.Get with an empty bucket name returned %v, want ErrBucketNameRequired", err)
+	if shortcuts, ok := runner.db.(ShortcutsDB); ok {
+		if _, err := shortcuts.Get(nil, []byte("key")); !errors.Is(err, errs.BucketNameRequired) {
+			runner.fail("DB.Get with an empty bucket name returned %v, want ErrBucketNameRequired", err)
+		}
 	}
 	path, ok := runner.existingBucket()
 	err := runner.db.Update(func(tx Tx) error {
@@ -277,13 +304,15 @@ func (runner *runner) checkKeyLimits() {
 		if _, err := bucket.Get(nil); !errors.Is(err, errs.KeyRequired) && !runner.explained(err) {
 			runner.fail("Get with an empty key returned %v, want ErrKeyRequired", err)
 		}
-		if _, err := bucket.CreateBucket(nil); !errors.Is(err, errs.BucketNameRequired) && !runner.explained(err) {
-			runner.fail("Bucket.CreateBucket with an empty name returned %v, want ErrBucketNameRequired", err)
+		if nested, ok := bucket.(NestedBucket); ok {
+			if _, err := nested.CreateBucket(nil); !errors.Is(err, errs.BucketNameRequired) && !runner.explained(err) {
+				runner.fail("Bucket.CreateBucket with an empty name returned %v, want ErrBucketNameRequired", err)
+			}
 		}
 		// A returned error does not change the bucket, but abort anyway, so the check changes nothing.
 		return errAbort
 	})
-	runner.target.Quiesce(runner.db)
+	runner.target.quiesce(runner.db)
 	if !errors.Is(err, errAbort) {
 		_ = runner.checkCallError("Update for key limits", err)
 	}
@@ -306,7 +335,7 @@ func (runner *runner) checkPanicInUpdate() {
 			return runner.runCallback(tx, mutations, false, endPanic, &applied)
 		})
 	}()
-	runner.target.Quiesce(runner.db)
+	runner.target.quiesce(runner.db)
 	switch {
 	case recovered == nil:
 		// A change can fail before the panic, and then the callback returns its error instead.
@@ -332,7 +361,7 @@ func (runner *runner) checkGoexitInUpdate() {
 		returned = true
 	}()
 	<-done
-	runner.target.Quiesce(runner.db)
+	runner.target.quiesce(runner.db)
 	// A change can fail before the Goexit, and then Update returns the callback error.
 	if returned && err == nil {
 		runner.fail("Update with an exiting callback returned nil")

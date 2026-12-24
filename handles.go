@@ -18,13 +18,17 @@ type backupRecord struct {
 // A backup holds the committed state at its start. A failed backup leaves a complete file or no file.
 // With SyncFull or SyncNormal, the last complete backup must survive every later power failure.
 func (runner *runner) backup() {
+	backupDB, ok := runner.db.(BackupDB)
+	if !ok {
+		return
+	}
 	runner.backups++
 	path := fmt.Sprintf("backup-%d", runner.backups)
 	if runner.config.PathMode != pathRelative {
 		path = simDir + "/" + path
 	}
 	record := &backupRecord{path: path, state: cloneState(runner.model.state)}
-	err := runner.db.Backup(path)
+	err := backupDB.Backup(path)
 	runner.event("Backup(%s): %v", path, err)
 	if err != nil && !runner.explained(err) {
 		runner.fail("Backup: unexpected error: %v", err)
@@ -72,7 +76,7 @@ func (runner *runner) checkBackup(record *backupRecord) {
 	defer db.Close()
 	state, err := runner.readState(db)
 	if err == nil {
-		err = runner.target.CheckPages(db)
+		err = runner.target.checkPages(db)
 	}
 	switch {
 	case err != nil:
@@ -179,15 +183,29 @@ func (runner *runner) checkReadOnly() {
 		return
 	}
 	bucket, key := []byte(runner.work.bucketNames[0]), []byte("key")
-	for _, write := range []struct {
+	writes := []struct {
 		name string
 		err  error
 	}{
 		{"Update", runner.db.Update(func(Tx) error { return nil })},
-		{"Put", runner.db.Put(bucket, key, []byte("value"))},
-		{"Delete", runner.db.Delete(bucket, key)},
-		{"DeleteBucket", runner.db.DeleteBucket(bucket)},
-	} {
+	}
+	if shortcuts, ok := runner.db.(ShortcutsDB); ok {
+		writes = append(writes,
+			struct {
+				name string
+				err  error
+			}{"Put", shortcuts.Put(bucket, key, []byte("value"))},
+			struct {
+				name string
+				err  error
+			}{"Delete", shortcuts.Delete(bucket, key)},
+			struct {
+				name string
+				err  error
+			}{"DeleteBucket", shortcuts.DeleteBucket(bucket)},
+		)
+	}
+	for _, write := range writes {
 		if !errors.Is(write.err, runner.target.Errors.DatabaseReadOnly) {
 			runner.fail("%s on a read-only handle returned %v, want ErrDatabaseReadOnly", write.name, write.err)
 		}

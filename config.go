@@ -283,6 +283,51 @@ func newConfig(seed uint64) Config {
 	return config
 }
 
+// applyCapabilities disables config options, faults, and operations that target does not support.
+// When target enables every capability and hook, applyCapabilities leaves config unchanged so seed replays stay identical.
+func applyCapabilities(config *Config, target Target) {
+	caps := target.Capabilities
+	if !caps.SyncModes {
+		config.Sync = SyncFull
+	}
+	if !caps.OptionChanges {
+		config.OptionChanges = false
+	}
+	if !caps.DataPageChecksums {
+		config.Checksums = false
+		config.Disk.ReadCorruption = disk.Never
+		config.Disk.Misdirect = disk.Never
+	}
+	if !caps.CorruptAtRest {
+		config.CorruptAtRest = disk.Never
+	}
+	if !caps.NestedBuckets {
+		config.NestedBuckets = false
+	}
+	if !caps.DeleteBatch {
+		config.MutationWeights[mutationDeleteBatch] = 0
+	}
+	if !caps.Backup {
+		config.OperationWeights[opBackup] = 0
+	}
+	if !caps.ReadOnly {
+		config.OperationWeights[opReadOnly] = 0
+		config.ReadOnlyRecovery = disk.Never
+	}
+	if !caps.Shortcuts {
+		config.OperationWeights[opGet] = 0
+	}
+	if !caps.Contracts {
+		config.OperationWeights[opContracts] = 0
+	}
+	if target.Checkpoint == nil {
+		config.OperationWeights[opCheckpoint] = 0
+	}
+	if target.Batch == nil {
+		config.OperationWeights[opBatch] = 0
+	}
+}
+
 // paths returns the path that Open gets and the absolute path of the main file.
 func (config Config) paths() (openPath, realPath string) {
 	switch config.PathMode {
