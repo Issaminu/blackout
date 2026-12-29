@@ -291,13 +291,22 @@ func (runner *runner) runBucketChange(tx Tx, mutation txMutation, applied *[]txM
 }
 
 // runCallback runs the changes of one write callback and then ends it.
+// A careless callback ignores the errors that faults cause.
 // A failed, aborted, panicking, or exiting callback reverts its model changes, because the engine discards its changes too.
-func (runner *runner) runCallback(tx Tx, mutations []txMutation, abort bool, ending callbackEnding, applied *[]txMutation) error {
+func (runner *runner) runCallback(tx Tx, mutations []txMutation, abort, careless bool, ending callbackEnding, applied *[]txMutation) error {
 	mark := runner.model.mark()
 	var err error
 	for _, mutation := range mutations {
 		if err = runner.runMutation(tx, mutation, applied); err != nil {
-			break
+			if !careless || runner.failure != nil || errors.Is(err, errCheckFailed) {
+				break
+			}
+			// Continue as if the call succeeded. The model does not have the change of this call.
+			// The engine must then keep none of its changes, or refuse the whole transaction.
+			runner.ignoredError = true
+			runner.stats.IgnoredErrors++
+			runner.event("the callback ignores the error of %v: %v", mutation, err)
+			err = nil
 		}
 	}
 	if err == nil && abort {
@@ -352,6 +361,9 @@ func (runner *runner) update() {
 	if len(mutations) == 1 && !abort && runner.work.rand.Bool() && runner.shortcut(mutations[0]) {
 		return
 	}
+	// A careless callback ignores the errors of its calls and returns nil.
+	careless := runner.target.Errors.TxFailed != nil && runner.work.rand.Chance(disk.OneIn(4))
+	defer func() { runner.ignoredError = false }()
 	mark := runner.model.mark()
 	var applied []txMutation
 	called := false
@@ -361,7 +373,7 @@ func (runner *runner) update() {
 		if wtx, ok := tx.(WritableTx); ok && !wtx.Writable() {
 			runner.fail("Tx.Writable is false inside Update")
 		}
-		callbackErr = runner.runCallback(tx, mutations, abort, endReturn, &applied)
+		callbackErr = runner.runCallback(tx, mutations, abort, careless, endReturn, &applied)
 		return callbackErr
 	})
 	// Wait for any background batch/checkpoint worker so the next step stays deterministic.
@@ -369,12 +381,23 @@ func (runner *runner) update() {
 	switch {
 	case !called:
 		runner.fail("Update did not call its callback: %v", err)
+	case runner.target.flat && errors.Is(callbackErr, runner.target.Errors.WALWriteFailed):
+		// Without transactions, each write is its own commit, so the result of this write is unknown.
+		if runner.model.apply(mutations[0]) {
+			applied = mutations[:1]
+		}
+		runner.finishCommit("write", mark, callbackErr, applied)
 	case callbackErr != nil:
 		runner.stats.Aborts++
 		if !errors.Is(err, callbackErr) {
 			runner.fail("Update returned %v, want the callback error %v", err, callbackErr)
 		}
 		runner.event("update aborted: %v", callbackErr)
+	case runner.ignoredError && errors.Is(err, runner.target.Errors.TxFailed):
+		runner.stats.Aborts++
+		runner.stats.RefusedCommits++
+		runner.model.rollback(mark)
+		runner.event("update refused after an ignored error: %v", err)
 	default:
 		runner.finishCommit("update", mark, err, applied)
 	}
@@ -462,7 +485,7 @@ func (runner *runner) batch() {
 		callbacks[index] = item
 		functions[index] = func(tx Tx) error {
 			item.called = true
-			item.err = runner.runCallback(tx, item.mutations, item.abort, item.ending, &item.applied)
+			item.err = runner.runCallback(tx, item.mutations, item.abort, false, item.ending, &item.applied)
 			return item.err
 		}
 	}
@@ -722,6 +745,26 @@ func (runner *runner) checkpoint() {
 	err := runner.target.Checkpoint(runner.db)
 	runner.event("checkpoint: %v", err)
 	_ = runner.checkCallError("checkpoint", err)
+}
+
+// syncDB runs DB.Sync.
+// A successful call makes every acknowledged commit durable, so the durable floor moves, even with SyncNormal.
+func (runner *runner) syncDB() {
+	db, ok := runner.db.(SyncDB)
+	if !ok {
+		return
+	}
+	err := db.Sync()
+	runner.event("sync: %v", err)
+	if err == nil {
+		if runner.syncing() {
+			runner.model.setFloor()
+		}
+		return
+	}
+	if runner.checkCallError("Sync", err) != nil && errors.Is(err, runner.target.Errors.DatabaseWriteFailed) {
+		runner.mainSyncFailed = true
+	}
 }
 
 // reopen closes the handle cleanly and opens the file again.

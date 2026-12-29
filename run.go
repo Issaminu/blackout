@@ -32,6 +32,8 @@ type runner struct {
 	step            int
 	faults          bool          // injected errors are enabled outside the checks
 	stopped         bool          // the handle returned ErrWALWriteFailed
+	mainSyncFailed  bool          // DB.Sync stopped the current handle with ErrDatabaseWriteFailed
+	ignoredError    bool          // the current callback ignored the error of a call
 	closeStopped    bool          // the last Close found a handle that ErrWALWriteFailed stopped
 	powerLost       bool          // a power failure happened since the last verified open
 	uncertainOpen   bool          // a commit result is unknown, and no open has resolved it yet
@@ -222,6 +224,8 @@ func (runner *runner) runOperation(op operation) {
 		runner.readOnly()
 	case opReaders:
 		runner.readers()
+	case opSync:
+		runner.syncDB()
 	}
 }
 
@@ -250,19 +254,28 @@ func (runner *runner) checkpointStopped() bool {
 		return false
 	}
 	err := runner.db.View(func(Tx) error { return nil })
-	if !errors.Is(err, runner.target.Errors.WALWriteFailed) {
+	if !errors.Is(err, runner.stopError()) {
 		return false
 	}
-	runner.event("a checkpoint stopped the handle: %v", err)
+	runner.event("a checkpoint or a sync stopped the handle: %v", err)
 	return true
+}
+
+// stopError returns the error that every call on a stopped handle returns.
+func (runner *runner) stopError() error {
+	if runner.mainSyncFailed {
+		return runner.target.Errors.DatabaseWriteFailed
+	}
+	return runner.target.Errors.WALWriteFailed
 }
 
 // recoverStopped follows the documented procedure after ErrWALWriteFailed: check that the handle stopped, then close it and open the file again.
 // The crash generator can crash the process instead.
 func (runner *runner) recoverStopped() {
 	runner.stopped = false
-	if err := runner.db.View(func(Tx) error { return nil }); !errors.Is(err, runner.target.Errors.WALWriteFailed) {
-		runner.fail("View after ErrWALWriteFailed returned %v, want ErrWALWriteFailed", err)
+	// Without transactions, an empty View does not reach the engine, so it cannot show that the handle stopped.
+	if err := runner.db.View(func(Tx) error { return nil }); !runner.target.flat && !errors.Is(err, runner.stopError()) {
+		runner.fail("View on a stopped handle returned %v, want %v", err, runner.stopError())
 		return
 	}
 	if runner.crash.enabled && runner.crash.afterWALFailure() {
@@ -303,7 +316,7 @@ func (runner *runner) updateFloor() {
 // It reports false when a crash interrupted Close.
 func (runner *runner) closeDB() bool {
 	// Close of a stopped handle keeps the WAL without a sync, so it does not make the latest state durable.
-	stopped := errors.Is(runner.db.View(func(Tx) error { return nil }), runner.target.Errors.WALWriteFailed)
+	stopped := errors.Is(runner.db.View(func(Tx) error { return nil }), runner.stopError())
 	for attempt := 0; ; attempt++ {
 		if attempt == closeTries {
 			runner.fsys.SetFaults(false)
@@ -313,6 +326,7 @@ func (runner *runner) closeDB() bool {
 		runner.event("close: %v", err)
 		if err == nil {
 			runner.db = nil
+			runner.mainSyncFailed = false
 			runner.closeStopped = stopped
 			switch {
 			case stopped:
@@ -342,6 +356,7 @@ func (runner *runner) closeDB() bool {
 
 // recoverCrash drops the crashed handle, restarts the simulated process, and checks the recovered state.
 func (runner *runner) recoverCrash() {
+	runner.mainSyncFailed = false
 	if runner.session.sync == SyncNone {
 		runner.stats.UnsyncedWALCrashes++
 	}

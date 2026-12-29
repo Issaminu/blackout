@@ -22,10 +22,11 @@ const (
 	opBackup               // DB.Backup, then a check of the backup file
 	opReadOnly             // a clean Close, a read-only handle, and then a writable handle again
 	opReaders              // several read transactions at once, in turns
+	opSync                 // DB.Sync
 	operationCount
 )
 
-var operationNames = [operationCount]string{"update", "batch", "get", "view", "checkpoint", "reopen", "contracts", "backup", "read-only", "readers"}
+var operationNames = [operationCount]string{"update", "batch", "get", "view", "checkpoint", "reopen", "contracts", "backup", "read-only", "readers", "sync"}
 
 const (
 	pathAbsolute = iota // Open gets the absolute path of the main file
@@ -335,6 +336,9 @@ func applyCapabilities(config *Config, target Target) {
 	}
 	if !caps.Backup {
 		config.OperationWeights[opBackup] = 0
+	}
+	if !caps.Sync {
+		config.OperationWeights[opSync] = 0
 	}
 	if !caps.ReadOnly {
 		config.OperationWeights[opReadOnly] = 0

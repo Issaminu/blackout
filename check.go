@@ -15,9 +15,13 @@ var errCheckFailed = errors.New("blackout check failed")
 
 // explained reports whether a fault explains err.
 // The error chain must contain an injected I/O error or a simulated crash; "some error after some fault" is not enough.
-// The one exception is a read that returned a flipped bit in the current step: KVLite then reports a checksum or format error, without the cause in the chain.
+// After a callback ignored an error, the transaction can also be stopped (Errors.TxFailed).
+// The other exception is a read that returned a flipped bit in the current step: KVLite then reports a checksum or format error, without the cause in the chain.
 func (runner *runner) explained(err error) bool {
 	if errors.Is(err, disk.ErrInjected) || errors.Is(err, disk.ErrCrashed) {
+		return true
+	}
+	if runner.ignoredError && errors.Is(err, runner.target.Errors.TxFailed) {
 		return true
 	}
 	corrupted := runner.fsys.Stats().ReadCorruptions > runner.readCorruptions

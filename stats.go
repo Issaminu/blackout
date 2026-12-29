@@ -8,6 +8,8 @@ type Stats struct {
 	Steps                [operationCount]int
 	Commits              int // acknowledged commits that changed data
 	Aborts               int // transactions that their callback or a fault ended before the commit
+	IgnoredErrors        int // errors of calls that a careless callback ignored
+	RefusedCommits       int // transactions that the engine refused after an ignored error
 	UncertainKept        int // unknown results that recovery showed
 	UncertainLost        int // unknown results that recovery did not show
 	LostUnsyncedCommits  int // acknowledged commits that a power failure legally lost
@@ -72,6 +74,8 @@ func (stats *Stats) Add(other Stats) {
 	stats.ReaderTurns += other.ReaderTurns
 	stats.Commits += other.Commits
 	stats.Aborts += other.Aborts
+	stats.IgnoredErrors += other.IgnoredErrors
+	stats.RefusedCommits += other.RefusedCommits
 	stats.UncertainKept += other.UncertainKept
 	stats.UncertainLost += other.UncertainLost
 	stats.LostUnsyncedCommits += other.LostUnsyncedCommits

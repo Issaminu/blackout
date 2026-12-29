@@ -98,6 +98,8 @@ func MissingCoverage(results []Result) []string {
 	}{
 		{"acknowledged commit", total.Commits},
 		{"aborted transaction", total.Aborts},
+		{"error that a callback ignored", total.IgnoredErrors},
+		{"transaction refused after an ignored error", total.RefusedCommits},
 		{"unknown result that recovery kept", total.UncertainKept},
 		{"unknown result that recovery lost", total.UncertainLost},
 		{"unsynced commit that a power failure lost", total.LostUnsyncedCommits},

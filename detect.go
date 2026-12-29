@@ -37,6 +37,7 @@ func DetectCapabilities(target Target) Capabilities {
 
 	_, caps.Shortcuts = db.(ShortcutsDB)
 	_, caps.Backup = db.(BackupDB)
+	_, caps.Sync = db.(SyncDB)
 
 	probeBucketName := []byte(defaultBucketName)
 	var cursorInvalidated bool

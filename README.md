@@ -91,6 +91,7 @@ Blackout keeps the required surface as small as possible and discovers everythin
 | `StatsBucket` | `Bucket` | Cross-checking `Bucket.Stats` (`KeyN`, `BucketN`) against full reads |
 | `ShortcutsDB` | `DB` | Top-level `Get`, `Put`, `Delete`, `DeleteBucket` shortcuts outside `View`/`Update` |
 | `BackupDB` | `DB`, `SimpleDB` | Online `Backup(path)` and post-crash backup survival checks |
+| `SyncDB` | `DB` | Explicit `Sync` calls that must make every acknowledged commit durable |
 | `StatsDB` | `DB`, `SimpleDB` | Cross-checking `DB.Stats` against simulated file sizes and monotonic counters |
 | `PathDB` | `DB`, `SimpleDB` | Verifying `Path()` after `Close` |
 | `WritableTx` | `Tx` | Verifying `Writable()` inside `View`, `Update`, and after callback return |
@@ -111,7 +112,7 @@ Blackout keeps the required surface as small as possible and discovers everythin
 
 When `Target.Capabilities` is `nil` (the default), `blackout.Run` runs `DetectCapabilities(target)` on an isolated scratch `disk.FS` inside the step-timeout watchdog before starting the seed:
 
-- **Interface capabilities** (`Delete`, `Cursor`, `NestedBuckets`, `DeleteBatch`, `PutBatch`, `GetBatch`, `Scans`, `Shortcuts`, `Backup`) are detected via Go type assertions on the opened `DB`, `Tx`, and `Bucket`.
+- **Interface capabilities** (`Delete`, `Cursor`, `NestedBuckets`, `DeleteBatch`, `PutBatch`, `GetBatch`, `Scans`, `Shortcuts`, `Backup`, `Sync`) are detected via Go type assertions on the opened `DB`, `Tx`, and `Bucket`.
 - **Hook capabilities** (`WAL`, `DataPageChecksums`, `CorruptAtRest`, `SyncModes`) are detected from the non-nil hooks supplied on `Target`.
 - **Behavioral capabilities** (`ReadOnly`, `OptionChanges`, `CursorInvalidation`, `Contracts`) are probed directly on the scratch database without touching the real run's filesystem or random stream.
 - **Graceful baseline fallbacks:**

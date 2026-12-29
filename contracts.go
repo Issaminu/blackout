@@ -356,7 +356,7 @@ func (runner *runner) checkPanicInUpdate() {
 	func() {
 		defer func() { recovered = recover() }()
 		err = runner.db.Update(func(tx Tx) error {
-			return runner.runCallback(tx, mutations, false, endPanic, &applied)
+			return runner.runCallback(tx, mutations, false, false, endPanic, &applied)
 		})
 	}()
 	runner.target.quiesce(runner.db)
@@ -380,7 +380,7 @@ func (runner *runner) checkGoexitInUpdate() {
 	go func() {
 		defer close(done)
 		err = runner.db.Update(func(tx Tx) error {
-			return runner.runCallback(tx, mutations, false, endGoexit, &applied)
+			return runner.runCallback(tx, mutations, false, false, endGoexit, &applied)
 		})
 		returned = true
 	}()

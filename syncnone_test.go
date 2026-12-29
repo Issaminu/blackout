@@ -180,7 +180,7 @@ func TestSyncNoneHealthyWritesKeepModelAndRollbackChecks(t *testing.T) {
 		return r.runCallback(tx, []txMutation{
 			{kind: mutationCreateBucket, path: "data"},
 			{kind: mutationPut, path: "data", key: "key", value: []byte("committed")},
-		}, false, endReturn, &applied)
+		}, false, false, endReturn, &applied)
 	})
 	r.finishCommit("update", mark, err, applied)
 	if r.failure != nil || r.model.latest != 1 || r.stats.Commits != 1 {
@@ -189,7 +189,7 @@ func TestSyncNoneHealthyWritesKeepModelAndRollbackChecks(t *testing.T) {
 	err = db.Update(func(tx Tx) error {
 		return r.runCallback(tx, []txMutation{
 			{kind: mutationPut, path: "data", key: "key", value: []byte("aborted")},
-		}, true, endReturn, &applied)
+		}, true, false, endReturn, &applied)
 	})
 	if !errors.Is(err, errAbort) || len(applied) != 0 || r.model.latest != 1 {
 		t.Fatalf("callback rollback: error=%v applied=%d latest=%d", err, len(applied), r.model.latest)

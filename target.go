@@ -160,6 +160,12 @@ type BackupDB interface {
 	Backup(path string) error
 }
 
+// SyncDB is an optional capability on [DB] that makes every acknowledged commit durable on request.
+// A failed Sync can stop the handle with [Errors.WALWriteFailed] or [Errors.DatabaseWriteFailed].
+type SyncDB interface {
+	Sync() error
+}
+
 // StatsDB is an optional capability on [DB] or [SimpleDB] exposing storage and counter statistics.
 type StatsDB interface {
 	Stats() (DBStats, error)
@@ -242,6 +248,8 @@ type Capabilities struct {
 	Shortcuts bool
 	// Backup enables online backup and crash-survival checks (requires [BackupDB]).
 	Backup bool
+	// Sync enables explicit storage syncs (requires [SyncDB]).
+	Sync bool
 	// ReadOnly enables read-only handles and read-only crash recovery checks.
 	ReadOnly bool
 	// SyncModes enables SyncNormal and SyncNone durability modes in addition to SyncFull.
@@ -274,6 +282,7 @@ func AllCapabilities() Capabilities {
 		Scans:              true,
 		Shortcuts:          true,
 		Backup:             true,
+		Sync:               true,
 		ReadOnly:           true,
 		SyncModes:          true,
 		OptionChanges:      true,
@@ -326,8 +335,12 @@ type Errors struct {
 	PathRequired         error
 	ScanCallbackRequired error
 	TxClosed             error
-	TxNotWritable        error
-	WALWriteFailed       error
+	// TxFailed is optional and has no default.
+	// The engine returns it from every later call in a transaction, and from [DB.Update], after a write failed halfway.
+	// With it, some callbacks ignore the errors of their calls and return nil.
+	TxFailed       error
+	TxNotWritable  error
+	WALWriteFailed error
 }
 
 func (e Errors) withDefaults() Errors {
@@ -354,6 +367,7 @@ func (e Errors) withDefaults() Errors {
 		PathRequired:         pick(e.PathRequired, ErrPathRequired),
 		ScanCallbackRequired: pick(e.ScanCallbackRequired, ErrScanCallbackRequired),
 		TxClosed:             pick(e.TxClosed, ErrTxClosed),
+		TxFailed:             e.TxFailed,
 		TxNotWritable:        pick(e.TxNotWritable, ErrTxNotWritable),
 		WALWriteFailed:       pick(e.WALWriteFailed, ErrWALWriteFailed),
 	}

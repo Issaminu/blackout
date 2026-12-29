@@ -539,7 +539,7 @@ func TestSimpleMinimalTargetAutoDetectsAndRuns(t *testing.T) {
 	if caps != (Capabilities{}) {
 		t.Fatalf("4-function SimpleDB detected unexpected capabilities: %+v", caps)
 	}
-	for seed := uint64(1); seed <= 6; seed++ {
+	for seed := uint64(1); seed <= 32; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			result := Run(minimal, seed, Settings{
 				Steps: 35,
