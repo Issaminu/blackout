@@ -72,6 +72,12 @@ func openBaselineDB(path string, mode os.FileMode, _ *Options, fsys *disk.FS, _ 
 			return nil, err
 		}
 	}
+	// After a failed sync, reads can show data that never reached storage, and a later sync does not write it.
+	// So write the valid log again before the sync.
+	if _, err := file.WriteAt(raw[:validOffset], 0); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
 		return nil, err
@@ -539,8 +545,9 @@ func TestSimpleMinimalTargetAutoDetectsAndRuns(t *testing.T) {
 	if caps != (Capabilities{}) {
 		t.Fatalf("4-function SimpleDB detected unexpected capabilities: %+v", caps)
 	}
-	for seed := uint64(1); seed <= 32; seed++ {
+	for seed := uint64(1); seed <= 1000; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
 			result := Run(minimal, seed, Settings{
 				Steps: 35,
 				Change: func(cfg *Config) {
