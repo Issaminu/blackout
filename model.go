@@ -53,10 +53,12 @@ const (
 	mutationGet
 	mutationDeleteBatch
 	mutationScan
+	mutationPutBatch
+	mutationGetBatch
 	mutationKindCount
 )
 
-var mutationNames = [mutationKindCount]string{"put", "delete", "create-bucket", "delete-bucket", "get", "delete-batch", "scan"}
+var mutationNames = [mutationKindCount]string{"put", "delete", "create-bucket", "delete-bucket", "get", "delete-batch", "scan", "put-batch", "get-batch"}
 
 // metaPath is the path of a pseudo-bucket for database settings.
 // The settings are model state, so every state check compares them like data.
@@ -81,11 +83,22 @@ type txMutation struct {
 	path  string // bucket path; for create-bucket and delete-bucket, the path of that bucket
 	key   string
 	value []byte
-	keys  []string // keys of a delete-batch
+	keys  []string // keys of a delete-batch, a put-batch, or a get-batch
+	// values holds the values of a put-batch, in the order of keys.
+	values [][]byte
 }
 
 func (mutation txMutation) String() string {
 	return fmt.Sprintf("%s(%q, %d-byte key, %d-byte value, %d keys)", mutationNames[mutation.kind], mutation.path, len(mutation.key), len(mutation.value), len(mutation.keys))
+}
+
+// entries returns the entries of a put-batch. The entries own their bytes.
+func (mutation txMutation) entries() []KeyValue {
+	entries := make([]KeyValue, len(mutation.keys))
+	for index, key := range mutation.keys {
+		entries[index] = KeyValue{Key: []byte(key), Value: slices.Clone(mutation.values[index])}
+	}
+	return entries
 }
 
 // undoRecord reverts one change of the model.
@@ -261,6 +274,22 @@ func applyChange(state dbState, mutation txMutation) (undoRecord, uint64, bool) 
 		}
 		if !changed {
 			return undoRecord{}, 0, false
+		}
+		return undoRecord{buckets: map[string]map[string][]byte{mutation.path: saved}}, hash, true
+	case mutationPutBatch:
+		// A batch is several puts, in order. Its undo record saves the bucket.
+		var hash uint64
+		saved := maps.Clone(content)
+		for index, key := range mutation.keys {
+			if old, existed := content[key]; existed {
+				hash ^= valueHash(mutation.path, key, old)
+			}
+			value := slices.Clone(mutation.values[index])
+			if value == nil {
+				value = []byte{}
+			}
+			content[key] = value
+			hash ^= valueHash(mutation.path, key, value)
 		}
 		return undoRecord{buckets: map[string]map[string][]byte{mutation.path: saved}}, hash, true
 	case mutationCreateBucket:

@@ -55,6 +55,8 @@ func DetectCapabilities(target Target) Capabilities {
 		_, caps.Cursor = b.(CursorBucket)
 		_, caps.NestedBuckets = b.(NestedBucket)
 		_, caps.DeleteBatch = b.(DeleteBatchBucket)
+		_, caps.PutBatch = b.(PutBatchBucket)
+		_, caps.GetBatch = b.(GetBatchBucket)
 		_, caps.Scans = b.(ScannerBucket)
 
 		// Probe cursor invalidation on bucket mutation.

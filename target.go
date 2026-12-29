@@ -112,7 +112,7 @@ type Tx interface {
 // Bucket is the baseline bucket interface exercised by Blackout: point Get and point Put.
 //
 // Optional capabilities auto-detected on Bucket:
-//   - [Deleter], [CursorBucket], [NestedBucket], [DeleteBatchBucket], [ScannerBucket], [StatsBucket]
+//   - [Deleter], [CursorBucket], [NestedBucket], [DeleteBatchBucket], [PutBatchBucket], [GetBatchBucket], [ScannerBucket], [StatsBucket]
 type Bucket interface {
 	Get(key []byte) ([]byte, error)
 	Put(key, value []byte) error
@@ -182,6 +182,25 @@ type DeleteBatchBucket interface {
 	DeleteBatch(keys [][]byte) error
 }
 
+// KeyValue is one entry of [PutBatchBucket.PutBatch].
+type KeyValue struct {
+	Key   []byte
+	Value []byte
+}
+
+// PutBatchBucket is an optional capability on [Bucket] supporting batch writes.
+// For repeated keys, the last entry supplies the stored value.
+type PutBatchBucket interface {
+	PutBatch(entries []KeyValue) error
+}
+
+// GetBatchBucket is an optional capability on [Bucket] supporting batch reads.
+// The values are in the order of keys, and a missing key has a nil value.
+// A key that names a nested bucket fails the whole call.
+type GetBatchBucket interface {
+	GetBatch(keys [][]byte) ([][]byte, error)
+}
+
 // ScannerBucket is an optional capability on [Bucket] supporting callback range, prefix,
 // and reverse scans.
 type ScannerBucket interface {
@@ -213,6 +232,10 @@ type Capabilities struct {
 	NestedBuckets bool
 	// DeleteBatch enables batch key deletion (requires [DeleteBatchBucket]).
 	DeleteBatch bool
+	// PutBatch enables batch writes (requires [PutBatchBucket]).
+	PutBatch bool
+	// GetBatch enables batch reads (requires [GetBatchBucket]).
+	GetBatch bool
 	// Scans enables ScanRange, ScanPrefix, and ScanReverse (requires [ScannerBucket]).
 	Scans bool
 	// Shortcuts enables DB.Get/Put/Delete/DeleteBucket shortcuts (requires [ShortcutsDB]).
@@ -246,6 +269,8 @@ func AllCapabilities() Capabilities {
 		Cursor:             true,
 		NestedBuckets:      true,
 		DeleteBatch:        true,
+		PutBatch:           true,
+		GetBatch:           true,
 		Scans:              true,
 		Shortcuts:          true,
 		Backup:             true,

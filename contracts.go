@@ -110,6 +110,11 @@ func (runner *runner) checkWriteInView() {
 				runner.fail("DeleteBatch in View returned %v, want ErrTxNotWritable", err)
 			}
 		}
+		if batchBucket, ok := bucket.(PutBatchBucket); ok {
+			if err := batchBucket.PutBatch([]KeyValue{{Key: []byte("key"), Value: []byte("value")}}); !errors.Is(err, errs.TxNotWritable) {
+				runner.fail("PutBatch in View returned %v, want ErrTxNotWritable", err)
+			}
+		}
 		if nested, ok := bucket.(NestedBucket); ok {
 			if _, err := nested.CreateBucket([]byte("never")); !errors.Is(err, errs.TxNotWritable) {
 				runner.fail("Bucket.CreateBucket in View returned %v, want ErrTxNotWritable", err)

@@ -238,7 +238,7 @@ func (runner *runner) checkMemory() {
 // applyMutation runs one model change in tx, without checks.
 func applyMutation(tx Tx, mutation txMutation) error {
 	switch mutation.kind {
-	case mutationGet, mutationScan:
+	case mutationGet, mutationScan, mutationGetBatch:
 		return nil
 	case mutationCreateBucket, mutationDeleteBucket:
 		parent, name := parentPath(mutation.path)
@@ -286,6 +286,12 @@ func applyMutation(tx Tx, mutation txMutation) error {
 			keys[index] = []byte(key)
 		}
 		return batchBucket.DeleteBatch(keys)
+	case mutationPutBatch:
+		batchBucket, ok := bucket.(PutBatchBucket)
+		if !ok {
+			return fmt.Errorf("bucket %q does not implement PutBatchBucket", mutation.path)
+		}
+		return batchBucket.PutBatch(mutation.entries())
 	}
 	return nil
 }

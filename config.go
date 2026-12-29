@@ -204,6 +204,8 @@ func newConfig(seed uint64) Config {
 		mutationGet:          uint64(rand.Range(0, 30)),
 		mutationDeleteBatch:  uint64(rand.Range(0, 5)),
 		mutationScan:         uint64(rand.Range(0, 5)),
+		mutationPutBatch:     uint64(rand.Range(0, 5)),
+		mutationGetBatch:     uint64(rand.Range(0, 5)),
 	}
 	config.MaxMutations = [...]int{1, 4, 16, 64}[rand.IntN(4)]
 	if rand.Chance(disk.OneIn(20)) {
@@ -324,6 +326,12 @@ func applyCapabilities(config *Config, target Target) {
 	}
 	if !caps.DeleteBatch {
 		config.MutationWeights[mutationDeleteBatch] = 0
+	}
+	if !caps.PutBatch {
+		config.MutationWeights[mutationPutBatch] = 0
+	}
+	if !caps.GetBatch {
+		config.MutationWeights[mutationGetBatch] = 0
 	}
 	if !caps.Backup {
 		config.OperationWeights[opBackup] = 0

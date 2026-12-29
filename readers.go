@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+
+	"github.com/Issaminu/blackout/disk"
 )
 
 // readers runs several read transactions at once, each one in its own goroutine.
@@ -73,6 +75,17 @@ func (runner *runner) runReader(id int, turn <-chan struct{}, done chan<- bool) 
 				bucket, err := runner.openBucketPath(tx, path)
 				if bucket == nil {
 					if err != nil {
+						return err
+					}
+					continue
+				}
+				if runner.target.caps().GetBatch && runner.work.rand.Chance(disk.OneIn(4)) {
+					// A batch read. Its values must also stay valid while the other readers run.
+					keys := make([]string, runner.work.rand.Range(1, 16))
+					for index := range keys {
+						keys[index] = runner.work.pickKey()
+					}
+					if err := runner.getBatch(op+" Bucket.GetBatch", bucket, path, keys, &held); err != nil {
 						return err
 					}
 					continue

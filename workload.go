@@ -105,6 +105,28 @@ func (work *workload) newMutation(model *stateModel) txMutation {
 		for index := range mutation.keys {
 			mutation.keys[index] = work.pickKey()
 		}
+	case mutationPutBatch, mutationGetBatch:
+		mutation.path = work.pickBucket(model)
+		count := work.rand.Range(1, 16)
+		if work.rand.Chance(disk.OneIn(10)) {
+			// An engine can split a large batch into runs.
+			count = work.rand.Range(17, 200)
+		}
+		mutation.keys = make([]string, count)
+		for index := range mutation.keys {
+			mutation.keys[index] = work.pickKey()
+		}
+		if kind == mutationPutBatch {
+			mutation.values = make([][]byte, count)
+			for index := range mutation.values {
+				if index < 16 {
+					mutation.values[index] = work.newValue()
+				} else {
+					// A large batch uses its first values again, so rare large values keep the memory small.
+					mutation.values[index] = mutation.values[index%16]
+				}
+			}
+		}
 	default:
 		mutation.path = work.pickBucket(model)
 		mutation.key = work.pickKey()

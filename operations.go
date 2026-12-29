@@ -78,6 +78,62 @@ func (runner *runner) keyError(path, key string) error {
 	return nil
 }
 
+// batchKeyError returns the error that the model expects for a batch call on keys in the bucket at path.
+func (runner *runner) batchKeyError(path string, keys []string) error {
+	for _, key := range keys {
+		if err := runner.keyError(path, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// getBatch reads keys in one GetBatch call and compares every value with the model.
+// When held is not nil, it keeps the returned values for the check at the end of the transaction.
+func (runner *runner) getBatch(op string, bucket Bucket, path string, keys []string, held *[]heldRead) error {
+	batchBucket, ok := bucket.(GetBatchBucket)
+	if !ok {
+		runner.fail("%s: bucket %q does not implement GetBatchBucket", op, path)
+		return errCheckFailed
+	}
+	input := make([][]byte, len(keys))
+	for index, key := range keys {
+		input[index] = []byte(key)
+	}
+	values, err := batchBucket.GetBatch(input)
+	if want := runner.batchKeyError(path, keys); want != nil {
+		return runner.expectError(op, err, want)
+	}
+	if err != nil {
+		return runner.checkCallError(op, err)
+	}
+	if len(values) != len(keys) {
+		runner.fail("%s: bucket %q: got %d values for %d keys", op, path, len(values), len(keys))
+		return errCheckFailed
+	}
+	for index, key := range keys {
+		if string(input[index]) != key {
+			runner.fail("%s: bucket %q: the call changed input key %d", op, path, index)
+			return errCheckFailed
+		}
+		want, found := runner.model.state[path][key]
+		if !found {
+			if values[index] != nil {
+				runner.fail("%s: bucket %q key %s: got a %d-byte value for a missing key", op, path, shortKey(key), len(values[index]))
+				return errCheckFailed
+			}
+			continue
+		}
+		if err := runner.checkValue(op, path, key, values[index], nil); err != nil {
+			return err
+		}
+		if held != nil {
+			*held = append(*held, heldRead{op: op, path: path, wantKey: key, value: values[index], want: want})
+		}
+	}
+	return nil
+}
+
 // runMutation runs one change in a write callback.
 // It applies the change to the model only after the engine accepts it.
 func (runner *runner) runMutation(tx Tx, mutation txMutation, applied *[]txMutation) error {
@@ -136,6 +192,29 @@ func (runner *runner) runMutation(tx Tx, mutation txMutation, applied *[]txMutat
 			return err
 		}
 		err = runner.checkCallError("DeleteBatch", err)
+	case mutationPutBatch:
+		batchBucket, ok := bucket.(PutBatchBucket)
+		if !ok {
+			runner.fail("PutBatch: bucket %q does not implement PutBatchBucket", mutation.path)
+			return errCheckFailed
+		}
+		// PutBatch must copy its keys and values: overwrite all buffers after the call.
+		entries := mutation.entries()
+		err = batchBucket.PutBatch(entries)
+		for _, entry := range entries {
+			clear(entry.Key)
+			clear(entry.Value)
+		}
+		if want := runner.batchKeyError(mutation.path, mutation.keys); want != nil {
+			// PutBatch can change some leaves before it fails, so the callback must return its error.
+			if err := runner.expectError("PutBatch", err, want); err != nil {
+				return err
+			}
+			return err
+		}
+		err = runner.checkCallError("PutBatch", err)
+	case mutationGetBatch:
+		return runner.getBatch("Bucket.GetBatch in Update", bucket, mutation.path, mutation.keys, nil)
 	case mutationGet:
 		value, getErr := bucket.Get(key)
 		if want := runner.keyError(mutation.path, mutation.key); want != nil {
